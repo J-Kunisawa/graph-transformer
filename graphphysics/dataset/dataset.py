@@ -11,19 +11,17 @@ from torch.utils.data import Dataset as TorchDataset
 from torch_geometric.data import Data, Dataset
 from torch_geometric.utils import add_random_edge, subgraph
 
+from graphphysics.dataset.preprocessing import GraphPreprocessing, add_edge_features, add_world_pos_features
 from graphphysics.utils.torch_graph import (
+    MeshData,
     compute_k_hop_edge_index,
-    compute_k_hop_graph,
     create_subgraphs,
     get_masked_indexes,
 )
 
 
 class BaseDataset(Dataset, ABC):
-    """
-    メッシュベースの物理シミュレーションデータを扱うための基底データセットクラス。
-    HDF5形式やXDMF形式などの具体的なデータ読み込みクラスは、このクラスを継承して実装される。
-    """
+    """HDF5 と XDMF のデータセットで、フレームの索引とグラフの前処理を共通化する。"""
     def __init__(
         self,
         meta_path: str,
@@ -39,16 +37,15 @@ class BaseDataset(Dataset, ABC):
         num_partitions: Optional[int] = None,
         max_nodes_per_partition: Optional[int] = None,
     ):
-        # シミュレーションの詳細情報（物理量の名前や時間ステップなど）を含むJSONを読み込む
         with open(meta_path, "r") as fp:
             meta = json.load(fp)
 
-        # データの前処理はCPU上で行い、デバイス（GPU等）への転送はDataLoaderに遅延評価させる
+        # データローダーのワーカー内では CPU で前処理し、バッチのデバイス転送は呼び出し側で行う。
         self.device = torch.device("cpu")
 
         self.meta: Dict[str, Any] = meta
 
-        # ターゲット（モデルが予測する物理量。例: 'velocity'）が正しく定義されているか検証
+        # 予測対象には、メタデータで動的と定義されたフィールドを指定する。
         if targets is None or len(targets) == 0:
             raise ValueError("少なくとも1つのターゲット（予測対象）を指定する必要があります。")
         for target in targets:
@@ -58,13 +55,11 @@ class BaseDataset(Dataset, ABC):
                 raise ValueError(f"ターゲット {target} は時間変化する動的（dynamic）フィールドではありません。")
         self.targets = targets
 
-        # 1つのシミュレーションケース（軌跡）に含まれる総ステップ数
         self.trajectory_length: int = self.meta["trajectory_length"]
         self.num_trajectories: Optional[int] = None
         
-        # K-hop（数手先の隣接ノード）のエッジ情報を軌跡ごとにキャッシュして計算を省略するための辞書
-        self.khop_edge_index_cache: Dict[int, torch.Tensor] = {}
-        self.khop_edge_attr_cache: Dict[int, torch.Tensor] = {}
+        # K-hop の接続だけを軌跡ごとにキャッシュし、エッジ特徴量はフレームごとに計算する。
+        self._khop_cache: Dict[int, Tuple[int, torch.Tensor, torch.Tensor]] = {}
 
         self.preprocessing = preprocessing
         self.masking_ratio = masking_ratio
@@ -73,11 +68,10 @@ class BaseDataset(Dataset, ABC):
         self.add_edge_features = add_edge_features
         self.use_previous_data = use_previous_data
         
-        # 巨大なメッシュをサブグラフに分割する（Partitioning）設定
         self.use_partitioning = use_partitioning
 
         if use_partitioning:
-            # 分割数指定と、1分割あたりの最大ノード数指定は排他利用（どちらか一方のみ）
+            # 分割数と分割あたりの最大ノード数は同時に指定できない。
             if num_partitions is not None and max_nodes_per_partition is not None:
                 raise ValueError(
                     "'num_partitions'（分割数）か 'max_nodes_per_partition'（最大ノード数）のどちらか一方のみを指定してください。"
@@ -90,16 +84,16 @@ class BaseDataset(Dataset, ABC):
         self.num_partitions = num_partitions
         self.max_nodes_per_partition = max_nodes_per_partition
         
-        # 分割されたサブグラフのノードID情報を軌跡ごとにキャッシュする辞書
+        # 各軌跡の分割に含まれる元のノード番号を保持する。
         self.partitions_node_ids_cache: Dict[int, List[torch.Tensor]] = {}
         self.partitions_per_trajectory: Dict[int, int] = {}
         
-        # データセット全体でのサンプルの通し番号（グローバルインデックス）を管理する累積リスト
+        # 累積サンプル数を使い、通し番号から軌跡を特定する。
         self.cumulative_samples: List[int] = [0]
         self._size_dataset = 0
         self._len_dataset = 0
 
-        # （オプション）メッシュ間のグローバルな位置情報エッジ（world edges）の設定
+        # ワールド座標を格納する入力列の範囲。
         self.world_pos_index_start = None
         self.world_pos_index_end = None
         if world_pos_parameters is not None:
@@ -108,45 +102,32 @@ class BaseDataset(Dataset, ABC):
 
     @property
     def size_dataset(self) -> int:
-        """データセット内の総軌跡数（シミュレーションケース数）を返す"""
+        """シミュレーションの軌跡数を返す。"""
         return self._size_dataset
 
     @abstractmethod
     def _build_index_map(self):
-        """データセットのインデックスマップを構築するための抽象メソッド（子クラスで実装）"""
+        """各軌跡のサンプル範囲を登録する。"""
         raise NotImplementedError
 
     def _get_indices(self, index: int) -> Tuple[int, int, int]:
-        """
-        DataLoaderから渡される1次元のグローバルなインデックス（例: 135番目のサンプル）から、
-        対応する軌跡番号(traj_index)、フレーム番号(frame)、サブグラフ番号(subgraph_idx)を逆算する。
-        """
-        # 二分探索を用いて、このインデックスがどの軌跡（シミュレーションケース）に属するかを高速に特定
+        """サンプルの通し番号を、軌跡・フレーム・分割の各番号に変換する。"""
         traj_index = bisect_right(self.cumulative_samples, index) - 1
 
-        # その軌跡の中でのローカルインデックス
         local_index = index - self.cumulative_samples[traj_index]
         num_partitions = self.partitions_per_trajectory[traj_index]
 
-        # 軌跡内の分割数を利用して、何フレーム目の、どのサブグラフ領域かを特定
+        # 各フレームの分割を順に並べているため、商がフレーム番号、余りが分割番号になる。
         frame_in_traj = local_index // num_partitions
         subgraph_idx = local_index % num_partitions
         
-        # 過去データ（t-1等）を入力に用いる場合、取得開始フレームを1つずらす
+        # 履歴を使う場合は、前フレームのない先頭を飛ばす。
         frame = frame_in_traj + int(self.use_previous_data)
         
         return traj_index, frame, subgraph_idx
 
     def _add_traj_to_index_map(self, traj_index: int, num_nodes: int):
-        """
-        1つの軌跡（シミュレーション動画）をインデックスマップに追加し、
-        総サンプル数（長さ）や分割情報を更新する。
-
-        パラメータ:
-            traj_index (int): 追加する軌跡のインデックス
-            num_nodes (int): その軌跡のメッシュを構成するノード数
-        """
-        # パーティショニング（メッシュ分割）が有効な場合、分割数を計算
+        """軌跡の分割数とサンプル数を計算し、累積索引に追加する。"""
         if self.use_partitioning:
             if self.num_partitions is not None:
                 num_partitions = self.num_partitions
@@ -157,14 +138,11 @@ class BaseDataset(Dataset, ABC):
 
         self.partitions_per_trajectory[traj_index] = num_partitions
         
-        # 予測に利用可能な有効フレーム数を計算
-        # 教師ラベル(t+1)用に1ステップ分を引き、さらに過去データ(t-1)を利用する場合はさらに1ステップ引く
+        # 次のフレームを教師値に使うため末尾を除く。履歴が必要な場合は先頭も除く。
         num_valid_frames = self.trajectory_length - 1 - int(self.use_previous_data)
 
-        # この軌跡から得られる合計サンプル数 = 有効フレーム数 × メッシュ分割数
         total_samples_in_traj = num_valid_frames * num_partitions
         
-        # データセットの全体の長さを更新
         self._len_dataset += total_samples_in_traj
         self.cumulative_samples.append(self._len_dataset)
 
@@ -173,22 +151,43 @@ class BaseDataset(Dataset, ABC):
 
     @abstractmethod
     def __getitem__(self, index: int) -> Data:
-        """1つのデータサンプル（グラフ）を取得する抽象メソッド（子クラスで実装）"""
+        """指定されたサンプルのグラフを返す。"""
         raise NotImplementedError
 
-    def _apply_preprocessing(self, graph: Data) -> Data:
-        """
-        グラフに対して前処理（ガウスノイズの付加など）を適用する。
-        """
-        if self.preprocessing is not None:
-            graph = self.preprocessing(graph)
+    def _prepare_graph(self, graph: Data, traj_index: int) -> Data:
+        preprocessing = self.preprocessing
+        if isinstance(preprocessing, GraphPreprocessing):
+            graph = preprocessing.prepare_topology(graph)
+        elif preprocessing is not None:
+            graph = preprocessing(graph)
+
+        original_edges = graph.edge_index
+        graph = self._apply_k_hop(graph, traj_index)
+        graph = self._add_random_edges(graph)
+        topology_changed = graph.edge_index is not original_edges and not torch.equal(
+            graph.edge_index, original_edges,
+        )
+        if topology_changed and graph.edge_attr is not None:
+            if self.add_edge_features:
+                raise ValueError("エッジ拡張と併用する特徴量は extra_edge_features で指定してください。")
+            graph.edge_attr = None
+
+        if isinstance(preprocessing, GraphPreprocessing):
+            graph = preprocessing.prepare_edge_features(graph)
+        elif self.add_edge_features and graph.edge_attr is None and graph.edge_index is not None:
+            if self.world_pos_index_start is None:
+                graph = T.Compose(add_edge_features())(graph)
+            else:
+                graph = add_world_pos_features(graph, self.world_pos_index_start, self.world_pos_index_end)
+
+        if not self.add_edge_features:
+            graph.edge_attr = None
+        if graph.edge_index is not None:
+            graph.edge_index = graph.edge_index.long()
         return graph
 
     def _add_random_edges(self, graph: Data) -> Data:
-        """
-        メッシュ上の情報の長距離伝播（ランダムジャンプ）をシミュレートするため、
-        隣接行列にランダムなエッジを一定割合(new_edges_ratio)で追加する。
-        """
+        """既存エッジ数に対する指定割合で、離れたノード間に無向エッジを追加する。"""
         new_edges_ratio = self.new_edges_ratio
         if new_edges_ratio <= 0.0 or new_edges_ratio > 1.0:
             return graph
@@ -200,73 +199,34 @@ class BaseDataset(Dataset, ABC):
             )
             return graph
 
-        # PyGの機能を用いてランダムな無向エッジを追加
-        new_edge_index, _ = add_random_edge(
-            edge_index, p=new_edges_ratio, force_undirected=True
+        graph.edge_index, _ = add_random_edge(
+            edge_index, p=new_edges_ratio, num_nodes=graph.num_nodes, force_undirected=True,
         )
-        graph.edge_index = new_edge_index
-        
-        # エッジが変化したため、デカルト座標や距離に基づくエッジ特徴量(edge_attr)を再計算する
-        if self.add_edge_features:
-            graph.edge_attr = None
-            edge_feature_computer = T.Compose(
-                [
-                    T.Cartesian(norm=False),
-                    T.Distance(norm=False),
-                ]
-            )
-            graph = edge_feature_computer(graph).to(self.device)
-
         return graph
 
     def _apply_k_hop(self, graph: Data, traj_index: int) -> Data:
-        """
-        K-hop展開（直接繋がっていない数手先のノード同士もエッジで結ぶ）をグラフに適用する。
-        計算コストを削減するため、一度計算したトポロジーはキャッシュに保存される。
-        """
-        if self.khop > 1:
-            if traj_index in self.khop_edge_index_cache:
-                # キャッシュが存在する場合はそれを再利用
-                khop_edge_index = self.khop_edge_index_cache[traj_index]
-                graph.edge_index = khop_edge_index.to(graph.edge_index.device)
-                if self.add_edge_features:
-                    khop_edge_attr = self.khop_edge_attr_cache[traj_index]
-                    graph.edge_attr = khop_edge_attr.to(graph.edge_attr.device)
-            else:
-                # K-hopエッジインデックスを計算し、キャッシュに保存
-                if self.add_edge_features:
-                    # エッジ特徴量（距離など）も含めて計算する場合
-                    graph = compute_k_hop_graph(
-                        graph,
-                        num_hops=self.khop,
-                        add_edge_features_to_khop=True,
-                        device=self.device,
-                        world_pos_index_start=self.world_pos_index_start,
-                        world_pos_index_end=self.world_pos_index_end,
-                    )
-                    self.khop_edge_index_cache[traj_index] = graph.edge_index.cpu()
-                    self.khop_edge_attr_cache[traj_index] = graph.edge_attr.cpu()
-                else:
-                    # トポロジー（繋がり）のみを計算する場合
-                    khop_edge_index = compute_k_hop_edge_index(
-                        graph.edge_index, self.khop, graph.num_nodes
-                    )
-                    self.khop_edge_index_cache[traj_index] = khop_edge_index.cpu()
-                    graph.edge_index = khop_edge_index.to(graph.edge_index.device)
+        """K-hop 以内のノードを接続する。ノード数と接続が同じ場合はキャッシュを再利用する。"""
+        if self.khop <= 1:
+            return graph
+        edges = graph.edge_index
+        if edges is None:
+            raise ValueError("K-hop の計算には edge_index が必要です。")
+        cached = self._khop_cache.get(traj_index)
+        if cached is not None and cached[0] == graph.num_nodes and torch.equal(edges, cached[1]):
+            graph.edge_index = cached[2].clone()
+        else:
+            graph.edge_index = compute_k_hop_edge_index(edges, self.khop, graph.num_nodes)
+            self._khop_cache[traj_index] = (graph.num_nodes, edges.clone(), graph.edge_index.clone())
         return graph
 
     def _apply_partition(self, graph: Data, node_ids: torch.Tensor):
-        """
-        提供されたノードID群（node_ids）に基づいて、巨大なグラフから部分グラフ（サブグラフ）を切り出す。
-        メモリ節約（VRAMオプティマイズ）のために利用される。
-        """
+        """指定ノードと、その中に収まるエッジ・セルを抽出する。"""
         node_ids, _ = node_ids.sort()
-        # 選択されたノードの特徴量と座標のみを抽出
         x = graph.x[node_ids]
         y = graph.y[node_ids]
         pos = graph.pos[node_ids]
 
-        # サブグラフ内のノード同士を結ぶエッジのみを抽出し、インデックスを 0 から振り直す(relabel_nodes=True)
+        # 分割内のエッジだけを残し、ノード番号を 0 始まりに振り直す。
         edge_index, edge_attr = subgraph(
             subset=node_ids,
             edge_index=graph.edge_index,
@@ -275,8 +235,7 @@ class BaseDataset(Dataset, ABC):
             num_nodes=graph.num_nodes,
         )
 
-        # 抽出されたデータから新しい小規模なDataオブジェクト（グラフ）を構築
-        sub_graph = Data(
+        sub_graph = MeshData(
             x=x,
             y=y,
             pos=pos,
@@ -285,21 +244,21 @@ class BaseDataset(Dataset, ABC):
             num_nodes=x.size(0),
             traj_index=graph.traj_index,
         )
+        local_ids = node_ids.new_full((graph.num_nodes,), -1)
+        local_ids[node_ids] = torch.arange(node_ids.numel(), device=node_ids.device)
+        for key in ("face", "tetra"):
+            if key in graph:
+                cells = local_ids[graph[key]]
+                sub_graph[key] = cells[:, (cells >= 0).all(dim=0)]
         return sub_graph
 
     def _get_partition(self, graph, traj_index, subgraph_idx):
-        """
-        特定の軌跡とサブグラフインデックスに対する、分割された部分グラフを取得する。
-        （初回アクセス時にMETISアルゴリズム等を用いてグラフをクラスタリング・分割する）
-        """
+        """初回にメッシュを分割し、以降は同じノード集合を使って部分グラフを切り出す。"""
         num_partitions = self.partitions_per_trajectory[traj_index]
         if num_partitions != 1:
             if traj_index not in self.partitions_node_ids_cache:
-                # キャッシュが無い場合はメッシュを分割（クラスタリング）し、所属ノードIDリストを保存
-                loader, node_ids = create_subgraphs(graph, num_partitions)
-                self.partitions_node_ids_cache[traj_index] = node_ids
+                self.partitions_node_ids_cache[traj_index] = create_subgraphs(graph, num_partitions)
 
-            # 指定されたサブグラフ領域に対応するノードID群を取得し、切り出しを適用
             partitioned_node_ids = self.partitions_node_ids_cache[traj_index][
                 subgraph_idx
             ].to(self.device)
@@ -307,16 +266,8 @@ class BaseDataset(Dataset, ABC):
 
         return graph
 
-    def _may_remove_edges_attr(self, graph: Data) -> Data:
-        """エッジ特徴量が不要な設定(add_edge_features=False)の場合、データから削除してメモリを節約する"""
-        if not self.add_edge_features:
-            graph.edge_attr = None
-        return graph
-
     def _get_masked_indexes(self, graph: Data) -> Optional[torch.Tensor]:
-        """
-        マスキング（MeshMask手法など）が有効な場合、隠蔽するノードのインデックスを取得する。
-        """
+        """マスキングが有効なら、グラフに残すノードの番号を返す。"""
         if self.masking_ratio is not None:
             selected_indices = get_masked_indexes(graph, self.masking_ratio)
             return selected_indices
@@ -324,7 +275,7 @@ class BaseDataset(Dataset, ABC):
             return None
 
 class MultiStepDataset(TorchDataset):
-    """同一trajectoryの連続サンプルをmulti-step学習用に返す。"""
+    """同じ軌跡・同じメッシュ分割の連続フレームを、複数ステップ学習用に返す。"""
 
     def __init__(self, dataset: BaseDataset, steps: int):
         if steps < 2:

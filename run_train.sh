@@ -1,15 +1,12 @@
 #!/usr/bin/env bash
 
-# ==============================================================================
-#  Cylinder Flow GNN Training Execution Script (2026)
-#  - 物理情報駆動(PINN)マルチロス、空間MTP補助学習、VRAM最適化を統合
-# ==============================================================================
+# 円柱周りの流れを学習し、実行ログとチェックポイントを保存する。
 
-# 既存のプロセスやエラー発生時にスクリプトを安全に即時停止させる設定
+# 学習コマンドが失敗したら、ログを tee で保存する場合も停止する。
 set -e
 set -o pipefail
 
-# --- 1. パスと基本環境の設定 ---
+# プロジェクトの場所、学習設定、保存先。
 PROJECT_ROOT="/workspace" 
 CONFIG_PATH="${PROJECT_ROOT}/training_config/xdmf_transformer.json"
 LOG_DIR="${PROJECT_ROOT}/logs"
@@ -18,33 +15,33 @@ CHECKPOINT_DIR="${PROJECT_ROOT}/checkpoints"
 mkdir -p "${LOG_DIR}"
 mkdir -p "${CHECKPOINT_DIR}"
 
-# --- 2. ハードウェア & ライブラリ最適化環境変数の注入 ---
-export CUDA_VISIBLE_DEVICES="0" # 使用するGPU IDを指定（複数ある場合は "0,1" など）
-export OMP_NUM_THREADS=4        # CPUデータローダーのMKLスレッド競合を防ぎ、オーバーヘッドを削減
+# 使用する GPU を選び、CPU の並列スレッド数を制限する。
+export CUDA_VISIBLE_DEVICES="0"
+export OMP_NUM_THREADS=4
 export PYTHONPATH="${PROJECT_ROOT}:${PYTHONPATH}"
 
-# --- 3. ハイパーパラメータの定義（Flagsオーバーライド） ---
-PROJECT_NAME="cylinder_flow_project"
-MODEL_SAVE_NAME="n=10000/re_100-300_transformer_s3_re0.2" # チェックポイント保存時の名前
-NUM_EPOCHS=150          # 10ステップから、十分な収束のために30エポックへスケールアップ
-BATCH_SIZE=4            # 5-step BPTTのVRAM増加を考慮（1更新あたり20フレーム）
-INIT_LR=0.001          # スケジューラのピーク学習率
-WARMUP_RATIO=0.02      # 線形ウォームアップ期間の割合
-NUM_WORKERS=8          # CPUでの前処理並列プロセス数（Ubuntuワークステーションのコア数に応じて調整）
-PREFETCH_FACTOR=2      # CPUがGPUの計算裏で先読みしておくバッチ数
-SEED=42                # 乱数シード
-MODEL_PATH=""   # 既存チェックポイントから再開する場合のパス
-RESUME_TRAINING=false   # 重みのみ引き継ぎ、multi-step用optimizer/early-stopを新規開始
-USE_PREVIOUS_DATA=false # 1ステップ前の履歴を使うかどうか
-PREVIOUS_DATA_START=3  # 過去データ(差分)の開始インデックス。 [u,v,p, diff_u,diff_v,diff_p, type,...] の diff_u の位置
-PREVIOUS_DATA_END=6    # 過去データ(差分)の終了インデックス（Pythonスライスと同様にこのインデックスは含まない）
-NO_EDGE_FEATURE=false  # エッジ特徴量を無効化するかどうか
-USE_PARTITIONING=false # グラフパーティショニングを使うかどうか
-NUM_PARTITIONS=""     # 分割数
-MAX_NODES_PER_PARTITION="" # 1部分グラフの最大ノード数
-GRADIENT_BATCH_SIZE=1  # 勾配累積ステップ数
+# train.py に渡す学習条件。
+PROJECT_NAME="mesh_scaling"
+MODEL_SAVE_NAME="mesh_re100/n=40000/re_100_gnn_mp10"  # チェックポイント名
+NUM_EPOCHS=300
+BATCH_SIZE=4  # 1 バッチあたりのグラフ数
+INIT_LR=0.001  # 基準学習率
+WARMUP_RATIO=0.02  # 総更新回数に占めるウォームアップの割合
+NUM_WORKERS=8  # データローダーのワーカー数
+PREFETCH_FACTOR=2  # ワーカーごとに先読みするバッチ数
+SEED=42
+MODEL_PATH=""  # 重みの読み込み元。空なら新規学習。
+RESUME_TRAINING=false  # true ならエポックとオプティマイザの状態も復元する。
+USE_PREVIOUS_DATA=false
+PREVIOUS_DATA_START=3  # 履歴差分の開始列
+PREVIOUS_DATA_END=6  # 履歴差分の終了列。この列自体は含まない。
+NO_EDGE_FEATURE=false
+USE_PARTITIONING=false
+NUM_PARTITIONS=""  # 分割数を指定する場合に設定する。
+MAX_NODES_PER_PARTITION=""  # ノード数で分割する場合に設定する。
+GRADIENT_BATCH_SIZE=2  # 2 バッチ分の勾配を累積してから重みを更新する。
 
-# --- 4. 実行ログのタイムスタンプ生成 ---
+# 実行ごとにログファイルを分ける。
 TIMESTAMP=$(date +"%Y%m%d_%H%M%S")
 EXEC_LOG="${LOG_DIR}/train_${TIMESTAMP}.log"
 
@@ -55,9 +52,7 @@ echo "   - 使用設定: ${CONFIG_PATH}"
 echo "   - 出力ログ: ${EXEC_LOG}"
 echo "========================================================================"
 
-# --- 5. 訓練コマンドの実行 ---
-# `nice -n 10`: システムの全体的なハングを防ぐため、CPUプロセスの優先度をわずかに下げて実行
-# `tee`: ログファイルに保存しつつ、標準出力（コンソール）にもリアルタイムで進捗を表示
+# 学習コマンドの引数を組み立てる。実行ログは画面とファイルの両方へ出す。
 TRAIN_ARGS=(
     --project_name="${PROJECT_NAME}"
     --training_parameters_path="${CONFIG_PATH}"

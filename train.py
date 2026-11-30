@@ -1,6 +1,5 @@
 import json
 import os
-import sys
 import warnings
 from typing import Optional
 
@@ -13,26 +12,25 @@ from loguru import logger
 from torch_geometric.loader import DataLoader
 
 import wandb
-from graphphysics.training.callback import LogPyVistaPredictionsCallback
 from graphphysics.training.lightning_module import LightningModule
 from graphphysics.training.parse_parameters import (
     get_dataset,
+    get_history_options,
     get_num_workers,
     get_preprocessing,
 )
 from graphphysics.utils.progressbar import ColabProgressBar
 
-# データ結合時のPyG内部ワーニング（バッチサイズ推定の曖昧さ）を非表示にしてログをクリーンに保つ
+# ノード数とグラフ数が混在する PyG バッチのサイズ推定警告を抑える。
 warnings.filterwarnings(
     "ignore", ".*Trying to infer the `batch_size` from an ambiguous collection.*"
 )
 
-# A100/H100/RTX等のTensorCoreを活用し、3D行列演算を高速化する設定（TensorFloat-32有効化）
+# float32 の行列積に高速な計算方式を許可する。
 torch.set_float32_matmul_precision("high")
-# マルチプロセスDataLoaderでのデータ共有時にファイルシステム枯渇（Too many open files）を防ぐ安全策
+# ワーカー間でテンソルを共有する際に、ファイル記述子の消費を抑える。
 torch.multiprocessing.set_sharing_strategy("file_system")
 
-# --- ABSLライブラリを用いたコマンドライン引数（Flags）の定義 ---
 FLAGS = flags.FLAGS
 flags.DEFINE_string("project_name", "my_project", "WandB上に作成するプロジェクト名")
 flags.DEFINE_integer("num_epochs", 10, "訓練を回す総エポック数")
@@ -47,14 +45,14 @@ flags.DEFINE_string("model_save_name", None, "訓練中に保存するチェッ�
 flags.DEFINE_string("model_path", None, "再開、または推論時に読み込むモデルチェックポイント（.ckpt）のパス")
 flags.DEFINE_bool("resume_training", False, "中断された訓練をチェックポイントから完全再開するかどうか")
 
-# 過去の時刻発展履歴（過去データ）のフィードバック設定
-flags.DEFINE_bool("use_previous_data", True, "時系列の連続性を強化するために1ステップ前の履歴を使用するか")
-flags.DEFINE_integer("previous_data_start", 4, "ノード特徴量内における過去データの格納開始インデックス")
-flags.DEFINE_integer("previous_data_end", 7, "ノード特徴量内における過去データの格納終了インデックス")
+# 履歴を使う場合の入力列。
+flags.DEFINE_bool("use_previous_data", None, "1ステップ前の履歴を使用するか。省略時は設定ファイルに従う")
+flags.DEFINE_integer("previous_data_start", None, "特徴量内の履歴開始列。省略時は設定ファイルに従う")
+flags.DEFINE_integer("previous_data_end", None, "特徴量内の履歴終了列。省略時は設定ファイルに従う")
 flags.DEFINE_bool("no_edge_feature", False, "エッジ特徴量（相対位置・距離）の計算を無効化するか")
 flags.DEFINE_string("training_parameters_path", None, "モデルやロスの詳細設定が記述されたJSONファイルのパス（必須）")
 
-# 大規模メッシュ用のMETIS分割パラメータ
+# 大規模メッシュの分割方法。
 flags.DEFINE_bool("use_partitioning", False, "VRAM節約のためにグラフパーティショニング（分割学習）を行うか")
 flags.DEFINE_integer("num_partitions", None, "メッシュ全体の分割数")
 flags.DEFINE_integer("max_nodes_per_partition", None, "1つの部分グラフに許容する最大ノード数")
@@ -62,10 +60,7 @@ flags.DEFINE_integer("gradient_batch_size", 1, "疑似バッチサイズ拡大�
 
 
 def _resolve_trainer_precision(enable_vram_optimizations: bool) -> Optional[str]:
-    """
-    GPUのアーキテクチャ性能を検出し、最適な自動混合精度（AMP）のモードを判定する。
-    Ampere世代以降であればbf16-mixed、それ以前のGPUであれば16-mixed（FP16）を返す。
-    """
+    """CUDA で省メモリ設定が有効なら、対応状況に応じて BF16 または FP16 の混合精度を選ぶ。"""
     if not enable_vram_optimizations or not torch.cuda.is_available():
         return None
     is_bf16_supported = getattr(torch.cuda, "is_bf16_supported", lambda: False)
@@ -73,9 +68,8 @@ def _resolve_trainer_precision(enable_vram_optimizations: bool) -> Optional[str]
 
 
 def main(argv):
-    del argv # ABSL仕様上の引数処理
+    del argv
 
-    # 必須パラメータファイルのチェック
     if not FLAGS.training_parameters_path:
         raise ValueError("--training_parameters_path でJSON設定ファイルのパスを指定する必要があります。")
 
@@ -90,7 +84,6 @@ def main(argv):
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-    # 引数フラグのローカル変数へのアンパック
     wandb_project_name = FLAGS.project_name
     num_epochs = FLAGS.num_epochs
     initial_lr = FLAGS.init_lr
@@ -103,15 +96,15 @@ def main(argv):
     model_path = FLAGS.model_path
     resume_training = FLAGS.resume_training
     use_edge_feature = not FLAGS.no_edge_feature
-    use_previous_data = FLAGS.use_previous_data
-    previous_data_start = FLAGS.previous_data_start
-    previous_data_end = FLAGS.previous_data_end
+    use_previous_data, previous_data_start, previous_data_end = get_history_options(
+        parameters, FLAGS.use_previous_data, FLAGS.previous_data_start, FLAGS.previous_data_end,
+    )
     use_partitioning = FLAGS.use_partitioning
     num_partitions = FLAGS.num_partitions
     max_nodes_per_partition = FLAGS.max_nodes_per_partition
     gradient_batch_size = FLAGS.gradient_batch_size
 
-    # JSON内のグローバル訓練オプションと引数フラグの同期
+    # 設定から補助学習と早期終了の条件を読み込む。
     training_params = parameters.setdefault("training", {})
     enable_vram_optimizations = bool(training_params.get("enable_vram_optimizations", False))
     training_params["enable_vram_optimizations"] = enable_vram_optimizations
@@ -128,10 +121,10 @@ def main(argv):
     if early_stopping_min_delta < 0.0:
         raise ValueError("training.early_stopping.min_delta は0以上である必要があります。")
 
-    # 乱数シードの完全固定（PyGのデータシャッフルやモデル初期化の再現性を確保）
+    # モデル初期化、データのシャッフル、ワーカーの乱数に使うシードを設定する。
     seed_everything(FLAGS.seed, workers=True)
 
-    # 外部前処理関数の動的読み込み
+    # データセット固有のノード特徴量を設定から選ぶ。
     extra_node_features = None
     extra_features_type = parameters.get("transformations", {}).get("preprocessing", {}).get("extra_features")
     if extra_features_type == "aneurysm":
@@ -143,7 +136,7 @@ def main(argv):
     elif extra_features_type == "append_previous":
         from graphphysics.external.append_previous import build_features as extra_node_features
 
-    # --- 1. 訓練用データセットの構築（ノイズ拡張ON） ---
+    # 学習用の前処理を作り、設定されたノイズ付加を適用できるようにする。
     train_preprocessing = get_preprocessing(
         param=parameters, 
         device=device, 
@@ -161,66 +154,61 @@ def main(argv):
         multi_step_steps=multi_step_steps if multi_step_enabled else 1,
     )
 
-    # --- 2. 検証用データセットの構築（時間の連続評価を壊さないようノイズ付加はOFF） ---
+    # 検証はノイズを加えず、時系列順に評価する。
     val_preprocessing = get_preprocessing(
         param=parameters, 
         device=device, 
         use_edge_feature=use_edge_feature,
-        remove_noise=True, # ノイズの除去
+        remove_noise=True,
         extra_node_features=extra_node_features,
     )
     val_dataset = get_dataset(
         param=parameters, preprocessing=val_preprocessing, use_edge_feature=use_edge_feature,
-        use_previous_data=use_previous_data, switch_to_val=True, # 検証データ用パスへ切り替え
+        use_previous_data=use_previous_data, switch_to_val=True,
     )
 
     num_workers = get_num_workers(param=parameters, default_num_workers=num_workers)
 
-    # PyG専用のDataLoaderキーワード引数の設定
     train_dataloader_kwargs = {
         "dataset": train_dataset,
         "shuffle": True,
         "batch_size": batch_size,
         "num_workers": num_workers,
-        "exclude_keys": ["tetra"], # ミニバッチ結合エラーを防ぐため、3D四面体セル生情報は除外
     }
 
     valid_dataloader_kwargs = {
         "dataset": val_dataset,
         "shuffle": False,
-        "batch_size": 1, # 自律回帰（ロールアウト）を1ケースずつ評価するためバッチサイズは1で固定
+        "batch_size": 1,  # ロールアウトでは 1 フレームずつ予測する。
         "num_workers": num_workers,
     }
 
-    # HDF5形式データセットの場合、GPUへの転送を高速化するためにピンメモリ（非同期メモリプール）を有効化
-    if train_dataset.type == "h5":
+    # GPU を使う場合は、CPU 上で前処理したバッチの転送用に固定メモリを使う。
+    if train_dataset.type in {"h5", "xdmf"}:
         pin_memory = device.type == "cuda"
         if os.getenv("FORCE_PIN_MEMORY", "1") == "0":
             pin_memory = False
         train_dataloader_kwargs["pin_memory"] = pin_memory
         valid_dataloader_kwargs["pin_memory"] = pin_memory
 
-    # マルチワーカー時のプリフェッチ（先読み並列パイプライン）の適用
+    # ワーカーをエポック間で再利用し、次のバッチを先読みする。
     if num_workers > 0:
         train_dataloader_kwargs.update({"prefetch_factor": prefetch_factor, "persistent_workers": True})
         valid_dataloader_kwargs.update({"prefetch_factor": prefetch_factor, "persistent_workers": True})
 
-    # データローダーの生成
     train_dataloader = DataLoader(**train_dataloader_kwargs)
     valid_dataloader = DataLoader(**valid_dataloader_kwargs)
 
-    # 最適化スケジューラに引き渡す総訓練ステップ数の厳密な事前計算
+    # 勾配累積を考慮して、学習率スケジューラ用の更新回数を見積もる。
     num_steps = num_epochs * len(train_dataloader) // gradient_batch_size
 
-    prev_data_kwargs = {}
-    if use_previous_data is True:
-        prev_data_kwargs = {
-            "use_previous_data": True,
-            "previous_data_start": previous_data_start,
-            "previous_data_end": previous_data_end,
-        }
+    prev_data_kwargs = dict(
+        use_previous_data=use_previous_data,
+        previous_data_start=previous_data_start,
+        previous_data_end=previous_data_end,
+    )
 
-    # --- 3. システムモジュール（LightningModule）のロードまたは新規立ち上げ ---
+    # チェックポイントを指定した場合は読み込み、省略時はモデルを初期化する。
     if model_path and os.path.isfile(model_path):
         logger.info(f"既存のチェックポイントから状態を復旧します: {model_path}")
         load_kwargs = dict(
@@ -263,20 +251,29 @@ def main(argv):
             **prev_data_kwargs,
         )
 
-    # --- 4. Weights & Biases (WandB) 実験管理システムの初期化 ---
+    wandb_init_timeout = float(os.getenv("WANDB_INIT_TIMEOUT", "90"))
+    if wandb_init_timeout <= 0:
+        raise ValueError("WANDB_INIT_TIMEOUT は正の値である必要があります。")
+    wandb_settings = wandb.Settings(init_timeout=wandb_init_timeout)
+
     if resume_training:
-        # 中断再開時は、過去のチェックポイントからサルベージした一意の run_id でセッションを再開
+        # 再開時はチェックポイントの実行 ID を使って W&B の記録を引き継ぐ。
         wandb_run = wandb.init(
-            project=wandb_project_name, id=lightning_module.wandb_run_id, resume="allow"
+            project=wandb_project_name,
+            id=lightning_module.wandb_run_id,
+            resume="allow",
+            settings=wandb_settings,
         )
     else:
-        wandb_run = wandb.init(project=wandb_project_name)
+        wandb_run = wandb.init(
+            project=wandb_project_name,
+            settings=wandb_settings,
+        )
 
     wandb_logger = WandbLogger(experiment=wandb_run)
-    lightning_module.wandb_run_id = wandb_logger.experiment.id # 新規セッションIDをモジュールへ記録
+    lightning_module.wandb_run_id = wandb_logger.experiment.id
     
-    # モデルの自動チェックポイント保存Callbackの設定
-    # 検証時の総ロールアウトRMSE（val_all_rollout_rmse）が最小のときのモデルを保存するように設定
+    # ロールアウト全体の RMSE が最小のモデルを保存する。
     monitor_metric = "val_all_rollout_rmse"
     if model_save_name is not None:
         checkpoint_callback = ModelCheckpoint(
@@ -299,7 +296,7 @@ def main(argv):
     lr_monitor = LearningRateMonitor(logging_interval="step")
 
     trainer_callbacks = [
-        ColabProgressBar(), # Colab環境用クリーンバー
+        ColabProgressBar(),
         checkpoint_callback,
         lr_monitor,
     ]
@@ -315,7 +312,6 @@ def main(argv):
             )
         )
 
-    # 実験メタ情報のWandB構成ページへの自動パッキング
     wandb_logger.experiment.config.update(
         {
             "architecture": parameters["model"]["type"],
@@ -331,17 +327,14 @@ def main(argv):
             "multi_step_loss": multi_step_enabled,
             "multi_step_loss_steps": multi_step_steps if multi_step_enabled else 1,
         },
-        # 再開時は、チェックポイント作成後に変更した実行設定（例: VRAM最適化）を
-        # 既存runへ反映できるようにする。新規runでは従来どおり変更を禁止する。
+        # 学習の再開時は、変更された設定を既存の W&B 実行に反映する。
         allow_val_change=resume_training,
     )
 
-    # 混合精度の解決結果を反映
     trainer_precision = _resolve_trainer_precision(enable_vram_optimizations)
     if enable_vram_optimizations and trainer_precision is None:
         logger.warning("省メモリ最適化が要求されましたが、CUDA(GPU)環境が無いため混合精度を無効化します。")
 
-    # --- 5. PyTorch Lightning Trainer の最終構成組み上げ ---
     trainer_kwargs = {
         "accelerator": "gpu" if torch.cuda.is_available() else "cpu",
         "devices": 1,
@@ -349,8 +342,8 @@ def main(argv):
         "logger": wandb_logger,
         "callbacks": trainer_callbacks,
         "log_every_n_steps": 100,
-        "gradient_clip_val": 1.0, # 長期シミュレーションでの勾配爆発を防ぐためのグラジエントクリッピング
-        "accumulate_grad_batches": gradient_batch_size, # 勾配累積の適用
+        "gradient_clip_val": 1.0,  # 勾配ノルムの上限
+        "accumulate_grad_batches": gradient_batch_size,
     }
     if trainer_precision is not None:
         trainer_kwargs["precision"] = trainer_precision
@@ -361,7 +354,7 @@ def main(argv):
 
     trainer = Trainer(**trainer_kwargs)
 
-    # --- 6. 訓練の実行トリガー（レジューム判定に伴うルート分岐） ---
+    # 学習を再開する場合は、重みに加えてエポックやオプティマイザの状態も読み込む。
     if model_path and os.path.isfile(model_path) and resume_training:
         logger.success("チェックポイントの状態（エポック、オプティマイザ）を引き継いで訓練を再開します。")
         trainer.fit(
@@ -380,6 +373,6 @@ def main(argv):
 
 
 if __name__ == "__main__":
-    # マルチプロセス DataLoader が CUDA テンソルを安全にやり取りできるようにプロセス開始方式を 'spawn' に強制
+    # データローダーのワーカーは独立したプロセスとして起動する。
     torch.multiprocessing.set_start_method("spawn")
     app.run(main)

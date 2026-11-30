@@ -18,7 +18,10 @@ from graphphysics.training.parse_parameters import (
     get_model,
     get_simulator,
 )
-from graphphysics.utils.loss import L2Loss, MultiLoss
+from graphphysics.utils.loss import (
+    ComponentL2Loss, ConvectionL2Loss, DivergenceL1Loss, DivergenceL1SmoothLoss,
+    DivergenceL2Loss, GradientL2Loss, L2Loss, MultiLoss,
+)
 from graphphysics.utils.meshio_mesh import (
     append_mesh_to_xdmf,
     convert_to_meshio_vtu,
@@ -29,31 +32,43 @@ from graphphysics.utils.scheduler import CosineWarmupScheduler
 
 
 def build_mask(param: dict, graph: Batch):
-    """
-    メッシュ内のノード属性から、値を強制上書き（リセット）すべき境界条件ノード（壁面、流入、障害物など）
-    の領域を特定するためのバイナリマスクを作成する。
-    通常の流体ノード（NORMAL）と流出ノード（OUTFLOW）以外（固定すべき条件領域）が True になる。
-    """
+    """通常流体（NORMAL）と流出（OUTFLOW）以外のノードを、境界値で上書きする対象にする。"""
     if len(graph.x.shape) > 2:
-        # 3次元バッチテンソル形状 [Batch, NumNodes, FeatureDim] の場合
+        # 3 次元入力では、第 2 軸の先頭からノード種別を取り出す。
         node_type = graph.x[:, 0, param["index"]["node_type_index"]]
     else:
-        # 通常のフラットグラフ形状 [NumNodes, FeatureDim] の場合
         node_type = graph.x[:, param["index"]["node_type_index"]]
         
-    # NORMAL または OUTFLOW である領域を特定し、それを論理反転（not）させる
     mask = torch.logical_or(node_type == NodeType.NORMAL, node_type == NodeType.OUTFLOW)
     mask = torch.logical_not(mask)
 
     return mask
 
 
+def build_boundary_override_lookup(param: dict, output_size: int) -> Optional[torch.Tensor]:
+    """ノード種別ごとに、教師値で上書きする速度・圧力成分を指定する。"""
+    if "boundary_overrides" not in param:
+        return None
+
+    overrides = param["boundary_overrides"]
+    fields = {"velocity": slice(0, 2), "pressure": slice(2, 3)}
+    if output_size != 3 or not isinstance(overrides, dict) or overrides.keys() != fields.keys():
+        raise ValueError("boundary_overrides には u, v, p の3成分出力と velocity, pressure の指定が必要です。")
+
+    lookup = torch.zeros((NodeType.SIZE, output_size), dtype=torch.bool)
+    for field, columns in fields.items():
+        node_names = overrides[field]
+        if not isinstance(node_names, list):
+            raise ValueError(f"boundary_overrides.{field} にはノード種別名のリストを指定してください。")
+        for name in node_names:
+            if not isinstance(name, str) or name not in NodeType.__members__ or name == "SIZE":
+                raise ValueError(f"boundary_overrides.{field} のノード種別が不明です: {name!r}")
+            lookup[NodeType[name], columns] = True
+    return lookup
+
+
 class LightningModule(L.LightningModule):
-    """
-    PyTorch Lightning 実行管理モジュール。
-    物理AIモデルの訓練ステップ、時系列自律回帰を用いた検証ループ、推論、
-    および空間自己教師あり学習（Spatial MTP）の統合パイプラインを司る。
-    """
+    """学習、時系列のロールアウト検証・推論、予測結果の保存を管理する。"""
     def __init__(
         self,
         parameters: dict,
@@ -70,24 +85,27 @@ class LightningModule(L.LightningModule):
         previous_data_end: int = None,
         prediction_save_path: str = "predictions",
         enable_vram_optimizations: bool = False,
+        restore_checkpoint_output_mode: bool = False,
     ):
         super().__init__()
-        # ハイパーパラメータ（引数）を checkpoint に自動保存
-        self.save_hyperparameters()
+        self.save_hyperparameters(ignore=["restore_checkpoint_output_mode"])
 
         device = "cuda" if torch.cuda.is_available() else "cpu"
 
         self.param = parameters
-        self.wandb_run_id = None # Weights & Biases の実行ID保持用
+        self.restore_checkpoint_output_mode = restore_checkpoint_output_mode
+        self.wandb_run_id = None
 
-        # 1. 設定JSONからコア演算プロセッサ（GNN / Transformer等）を取得・初期化
         processor = get_model(param=parameters, only_processor=only_processor)
         print(processor)
 
-        # 2. プロセッサをシミュレータラッパー（正規化・残差処理担当）に注入
         self.model = get_simulator(param=parameters, model=processor, device=device)
+        self.register_buffer(
+            "_boundary_override_lookup",
+            build_boundary_override_lookup(parameters, self.model.output_size),
+            persistent=False,
+        )
 
-        # 3. 損失関数の初期化（物理制約をブレンドした MultiLoss にも対応）
         self.loss, self.loss_name = get_loss(param=parameters)
         logger.info(f"Using loss {self.loss_name}")
         self.is_multiloss = False
@@ -95,10 +113,9 @@ class LightningModule(L.LightningModule):
             self.is_multiloss = True
 
         self.loss_masks = masks
-        self.val_loss = L2Loss() # 検証用は一律L2（RMSEベース）で評価
-        self.gradient_method = get_gradient_method(param=parameters)  # 有限差分法(finite_diff) または 最小二乗法(least_squares)
+        self.val_loss = L2Loss()  # 検証ステップの損失は平均二乗誤差（MSE）。
+        self.gradient_method = get_gradient_method(param=parameters)
 
-        # 最適化・学習率スケジューラ用設定
         self.learning_rate = learning_rate
         self.num_steps = num_steps
         self.warmup_ratio = warmup_ratio
@@ -113,7 +130,7 @@ class LightningModule(L.LightningModule):
         else:
             self.warmup = warmup
 
-        # 各種状態カウンタおよびバッファの初期化
+        # 検証ロールアウトの集計と、次のフレームに渡す状態。
         self.step_counter = 0
         self.first_step_losses: List[torch.Tensor] = []
         self.val_step_outputs = []
@@ -124,18 +141,18 @@ class LightningModule(L.LightningModule):
         self.last_val_prediction = None
         self.last_previous_data_prediction = None
 
-        # 過去履歴フィードバック用のインデックス範囲設定
+        # 履歴を入力する場合に差分を書き込む列範囲。
         self.use_previous_data = use_previous_data
         self.previous_data_start = previous_data_start
         self.previous_data_end = previous_data_end
 
-        # 推論（Prediction）モード用の時系列管理プロパティ
+        # 推論ロールアウトで次のフレームに渡す状態。
         self.prediction_save_path: str = prediction_save_path
         self.current_pred_trajectory = 0
         self.last_pred_prediction = None
         self.last_previous_data_pred_prediction = None
 
-        # 推論時の誤差統計用バッファ
+        # 推論の誤差・処理時間を集計する。
         self.predict_step_metrics: List[Dict[str, float]] = []
         self.predict_step_timings: List[Dict[str, float]] = []
         self.predict_global_squared_error = 0.0
@@ -150,14 +167,9 @@ class LightningModule(L.LightningModule):
         self.predict_field_slices = self._resolve_predict_field_slices()
         self.predict_case_error_statistics: Dict[int, Dict[str, float]] = {}
 
-        # 推論結果をディスクに書き出す際の圧縮フラグ
-        self.compress_predictions = (
-            parameters["compress_predictions"]
-            if hasattr(self.parameters, "compress_predictions")
-            else False
-        )
+        self.compress_predictions = bool(parameters.get("compress_predictions", False))
 
-        # --- 空間自己教師あり学習（Spatial Masked Target Prediction）のパラメータ定義 ---
+        # 複数ステップ学習と、空間 MTP の補助損失を設定する。
         training_params: Dict = parameters.setdefault("training", {})
         self.enable_vram_optimizations: bool = bool(
             enable_vram_optimizations or training_params.get("enable_vram_optimizations", False)
@@ -183,23 +195,22 @@ class LightningModule(L.LightningModule):
             raise ValueError("scheduled samplingのend_epochはstart_epoch以上にしてください。")
         
         self.use_spatial_mtp: bool = training_params.get("use_spatial_mtp", False)
-        self.spatial_mtp_alpha: float = training_params.get("spatial_mtp_alpha", 0.20) # 補助損失のブレンド重み
+        self.spatial_mtp_alpha: float = training_params.get("spatial_mtp_alpha", 0.20)
         self.spatial_mtp_centers_per_step: int = training_params.get("spatial_mtp_centers_per_step", 256)
         self.spatial_mtp_num_heads: int = training_params.get("spatial_mtp_num_heads", 4)
         self.spatial_mtp_num_layers: int = training_params.get("spatial_mtp_num_layers", 1)
         self.spatial_mtp_assume_undirected: bool = training_params.get("spatial_mtp_assume_undirected", True)
         self.spatial_mtp_max_neighbors: Optional[int] = training_params.get("spatial_mtp_max_neighbors")
 
-        # 内部特徴量フック用のプレースホルダー
+        # フックで取得した中間特徴量を、学習ステップ内で保持する。
         self.output_head: Optional[nn.Module] = None
         self.node_encoder: Optional[nn.Module] = None
         self.spatial_mtp: Optional[SpatialMTP1Hop] = None
         self._head_hook = None
         self._nodeenc_hook = None
-        self._penultimate_hidden = None
-        self._H_nodeenc = None
+        self._penultimate_hidden = []
+        self._H_nodeenc = []
 
-        # 空間MTPが有効な場合、専用フック回路を組み立てる
         if self.use_spatial_mtp:
             self._setup_spatial_mtp(processor, device)
 
@@ -207,15 +218,11 @@ class LightningModule(L.LightningModule):
         return self.model(graph)
 
     def _setup_spatial_mtp(self, processor: nn.Module, device: str) -> None:
-        """
-        プロセッサの内部構造を解析し、前方向計算（Forward）の途中の潜在特徴量を
-        自動的に傍受（フック）して空間ターゲット予測レイヤーと紐付ける。
-        """
-        # 標準的なモデル構造（EncodeProcessDecode）からコンポーネントを検索
+        """空間 MTP で使うノードエンコーダと出力ヘッドを特定し、中間特徴量を取得するフックを登録する。"""
         out_head = getattr(processor, "decode_module", None)
         node_encoder = getattr(processor, "nodes_encoder", None)
 
-        # 見つからない場合、Transolverアーキテクチャの内部モジュール名で再検索（フォールバック）
+        # 共通名で取得できなければ、Transolver の内部モジュールを調べる。
         if not isinstance(out_head, nn.Module) or not isinstance(node_encoder, nn.Module):
             transolver_model = getattr(processor, "model", None)
             if isinstance(transolver_model, nn.Module):
@@ -230,7 +237,7 @@ class LightningModule(L.LightningModule):
         if not isinstance(node_encoder, nn.Module):
             raise ValueError("空間MTPを有効にするには、プロセッサにエンコーダモジュール（'nodes_encoder' または 'model.preprocess'）が必要です。")
 
-        # 出力デコーダ内の最初の線形層を探索して隠れ層の次元数（d_model）を自動検出
+        # 出力ヘッドの入力次元を、最初の線形層から取得する。
         first_linear = next(
             (module for module in out_head.modules() if isinstance(module, nn.Linear)), None,
         )
@@ -247,25 +254,26 @@ class LightningModule(L.LightningModule):
             assume_undirected=self.spatial_mtp_assume_undirected, max_neighbors=self.spatial_mtp_max_neighbors,
         ).to(torch_device)
 
-        # --- フック関数の定義（順伝播の最中に特徴量をバッファへコピーする） ---
+        # 出力ヘッドの入力と、ノードエンコーダの出力をそれぞれ保持する。
         def _capture_head_input(module, inputs):
             hidden = inputs[0]
             if isinstance(hidden, torch.Tensor) and hidden.dim() > 2:
                 hidden = hidden.reshape(-1, hidden.size(-1))
-            self._penultimate_hidden = hidden # デコーダ直前の潜在空間特徴量をキャプチャ
+            if self.training:
+                self._penultimate_hidden.append(hidden)
 
         def _capture_nodeenc_output(module, inputs, outputs):
             features = outputs
             if isinstance(features, torch.Tensor) and features.dim() > 2:
                 features = features.reshape(-1, features.size(-1))
-            self._H_nodeenc = features # エンコーダ直後の初期グラフ特徴量をキャプチャ
+            if self.training:
+                self._H_nodeenc.append(features)
 
-        # モデルへフックを登録
         self._head_hook = out_head.register_forward_pre_hook(_capture_head_input)
         self._nodeenc_hook = node_encoder.register_forward_hook(_capture_nodeenc_output)
 
     def _remove_spatial_mtp_hooks(self) -> None:
-        """メモリリークや意図しない動作を防ぐため、登録されたフックを安全に解除する"""
+        """空間 MTP 用に登録したフックを解除する。"""
         if self._head_hook is not None:
             self._head_hook.remove()
             self._head_hook = None
@@ -276,15 +284,17 @@ class LightningModule(L.LightningModule):
     def _compute_spatial_mtp_loss(
         self, batch: Batch, target: torch.Tensor
     ) -> tuple[Optional[torch.Tensor], Dict[str, torch.Tensor]]:
-        """フックしてプールしておいた特徴量を基に、空間的な穴埋め自己教師ありタスクのLossを計算する。"""
+        """取得済みの特徴量を使って、空間 MTP の補助損失を計算する。"""
         if (not self.use_spatial_mtp) or (self.spatial_mtp is None):
             return None, {}
 
-        H = self._penultimate_hidden
         edge_index = getattr(batch, "edge_index", None)
-        if H is None or edge_index is None or target is None:
+        if not self._penultimate_hidden or not self._H_nodeenc or edge_index is None or target is None:
             return None, {}
 
+        # Transolver と EAGLE はグラフごとにフックを呼ぶため、バッチのノード順に連結する。
+        H = torch.cat(self._penultimate_hidden, dim=0)
+        H_neigh = torch.cat(self._H_nodeenc, dim=0)
         N = H.size(0)
         if N == 0:
             return None, {}
@@ -293,69 +303,92 @@ class LightningModule(L.LightningModule):
         if B == 0:
             return None, {}
 
-        # グラフ全体から評価対象の中心ノードをランダムサンプリングしてタスクを実行
         centers = torch.randperm(N, device=H.device)[:B]
         aux_loss, stats = self.spatial_mtp(
             H=H, edge_index=edge_index, centers=centers,
-            out_head=self.output_head, target=target, H_neigh=self._H_nodeenc,
+            out_head=self.output_head, target=target, H_neigh=H_neigh,
         )
         return aux_loss, stats
 
+    def _prediction_component_mask(self, node_type: torch.Tensor) -> Optional[torch.Tensor]:
+        if self._boundary_override_lookup is None:
+            return None
+        return ~self._boundary_override_lookup[node_type.long()]
+
+    def _apply_boundary_overrides(self, batch: Batch, predicted_outputs: torch.Tensor) -> torch.Tensor:
+        if self._boundary_override_lookup is None:
+            mask = build_mask(self.param, batch).unsqueeze(-1)
+        else:
+            node_type = batch.x[:, self.model.node_type_index].long()
+            mask = self._boundary_override_lookup[node_type]
+        return torch.where(mask, batch.y, predicted_outputs)
+
     def _training_step_single(self, batch: Batch):
-        """1ミニバッチ（グラフ）に対する訓練演算ステップ（主損失＋補助物理損失の計算とログ）。"""
+        """1 バッチの予測を計算し、設定に応じて主損失、物理損失、補助損失を記録する。"""
         batch = batch.to(self.device, non_blocking=True)
         
-        # 空間MTPのバッファを各ステップの開始時にクリア
+        # 別のステップの特徴量が混ざらないよう、順伝播前にフックのバッファを空にする。
         if self.use_spatial_mtp:
-            self._penultimate_hidden = None
-            self._H_nodeenc = None
+            self._penultimate_hidden.clear()
+            self._H_nodeenc.clear()
             
         node_type = batch.x[:, self.model.node_type_index]
+        component_mask = self._prediction_component_mask(node_type)
         
-        # シミュレータの順伝播を実行
-        network_output, target_delta_normalized, _ = self.model(batch)
+        network_output, target_normalized, _ = self.model(batch)
+        physical_args = {}
+        if self.is_multiloss or isinstance(self.loss, (
+            GradientL2Loss, ConvectionL2Loss, DivergenceL2Loss,
+            DivergenceL1Loss, DivergenceL1SmoothLoss,
+        )):
+            physical_args = {
+                "network_output_physical": self.model.build_outputs(batch, network_output),
+                "target_physical": batch.y,
+            }
 
-        # 損失（Loss）の計算分岐
         if self.is_multiloss:
-            # 物理制約ブレンドロスの世界線：物理場での勾配や発散を解くために、実物理スケールに出力を復元
-            network_output_physical = self.model.build_outputs(batch, network_output)
-            target_physical = self.model.build_outputs(batch, target_delta_normalized)
-            
             loss, train_losses = self.loss(
-                graph=batch, target=target_delta_normalized, network_output=network_output,
-                node_type=node_type, masks=self.loss_masks,
-                network_output_physical=network_output_physical, target_physical=target_physical,
+                graph=batch, target=target_normalized, network_output=network_output,
+                node_type=node_type, masks=self.loss_masks, component_mask=component_mask,
                 gradient_method=self.gradient_method, return_all_losses=True,
+                **physical_args,
             )
-            # 各物理ロス（質量保存誤差、滑らかさ誤差など）を個別にログ記録
+            # 複合損失の内訳を個別に記録する。
             for train_loss, loss_name in zip(train_losses, self.loss_name):
                 self.log(f"train_{loss_name}", train_loss, on_step=True, on_epoch=True, prog_bar=False)
             self.log("train_multiloss", loss, on_step=True, on_epoch=True, prog_bar=True)
 
         else:
-            # 標準的な単一データのL2誤差の世界線
+            component_loss = isinstance(self.loss, ComponentL2Loss)
             loss = self.loss(
-                graph=batch, target=target_delta_normalized, network_output=network_output,
+                graph=batch, target=target_normalized, network_output=network_output,
                 node_type=node_type, masks=self.loss_masks, gradient_method=self.gradient_method,
+                return_components=component_loss, component_mask=component_mask,
+                **physical_args,
             )
+            if component_loss:
+                loss, component_losses = loss
+                for name, value in zip(self.loss.component_names, component_losses):
+                    self.log(f"train_mse_{name}", value, on_step=True, on_epoch=True)
             self.log(f"train_{self.loss_name}", loss, on_step=True, on_epoch=True, prog_bar=True)
             
-        # 空間MTP自己教師あり補助損失の計算とメインLossへのブレンド
         if self.use_spatial_mtp and self.training:
-            aux_loss, stats = self._compute_spatial_mtp_loss(batch, target_delta_normalized)
+            aux_loss, stats = self._compute_spatial_mtp_loss(batch, target_normalized)
             if aux_loss is not None:
-                loss = loss + self.spatial_mtp_alpha * aux_loss # 補助ロスを加算結合
+                loss = loss + self.spatial_mtp_alpha * aux_loss
                 log_stats = {"sp_mtp/aux_loss": aux_loss.detach()}
                 for key, value in stats.items():
                     log_stats[key] = value.detach()
                 self.log_dict(log_stats, on_step=False, on_epoch=True, prog_bar=False, logger=True)
 
-        # 各ステップ終了時にフックバッファをクリアしてメモリを解放
+        # フックのバッファが計算グラフを持ち続けないよう、ステップ内で解放する。
         if self.use_spatial_mtp:
-            self._penultimate_hidden = None
-            self._H_nodeenc = None
+            self._penultimate_hidden.clear()
+            self._H_nodeenc.clear()
 
-        predicted_outputs = self.model.build_outputs(batch, network_output)
+        predicted_outputs = physical_args.get("network_output_physical")
+        if predicted_outputs is None and self.multi_step_enabled:
+            predicted_outputs = self.model.build_outputs(batch, network_output)
         return loss, predicted_outputs
 
     def _scheduled_sampling_probability(self) -> float:
@@ -396,10 +429,7 @@ class LightningModule(L.LightningModule):
                 step_batch.x[:, start:end] = previous_prediction
 
             step_loss, predicted_outputs = self._training_step_single(step_batch)
-            boundary_mask = build_mask(self.param, step_batch).unsqueeze(-1)
-            previous_prediction = torch.where(
-                boundary_mask, step_batch.y, predicted_outputs
-            )
+            previous_prediction = self._apply_boundary_overrides(step_batch, predicted_outputs)
             step_losses.append(step_loss)
 
         if len(step_losses) == 1:
@@ -411,23 +441,23 @@ class LightningModule(L.LightningModule):
         return loss
 
     def teardown(self, stage: Optional[str] = None) -> None:
-        """モジュールの実行終了時に呼び出され、フック回路を完全に破壊する"""
+        """処理の終了時に空間 MTP のフックを解除する。"""
         self._remove_spatial_mtp_hooks()
         super().teardown(stage)
 
     def _save_batch_to_xdmf(
         self, batch: Batch, save_dir: str, archive_filename: str, timestep: float = 1
     ):
-        """現在のグラフ（バッチ状態）を、ParaView対応の時系列 XDMF/H5 アーカイブファイルとして保存・追記する。"""
+        """1 フレームを時系列 XDMF/HDF5 に保存する。既存のファイルには末尾に追記する。"""
         os.makedirs(save_dir, exist_ok=True)
         archive_path = os.path.join(save_dir, archive_filename)
 
-        # meshio形式のVTU格子オブジェクトへ変換
         mesh = convert_to_meshio_vtu(batch, add_all_data=True) 
         
-        # ファイルが未存在なら新規作成、存在していれば後ろの時間フレームとして追記（Append）する
         if not os.path.exists(f"{archive_path}.h5") or not os.path.exists(f"{archive_path}.xdmf"):
-            meshes_to_xdmf(filename=archive_path, meshes=[mesh], timestep=timestep)
+            meshes_to_xdmf(
+                filename=archive_path, meshes=[mesh], timestep=timestep, compress=self.compress_predictions,
+            )
         else:
             append_mesh_to_xdmf(
                 filename=archive_path, mesh=mesh, timestep=timestep, compress=self.compress_predictions,
@@ -436,7 +466,7 @@ class LightningModule(L.LightningModule):
     def _batch_with_prediction(
         self, batch: Batch, predicted_outputs: torch.Tensor
     ) -> Batch:
-        """XDMF出力用に、入力場を今回の予測結果へ更新したグラフを返す。"""
+        """予測対象の入力列を予測値に置き換えた、XDMF 出力用のコピーを返す。"""
         output_batch = batch.clone()
         start = self.model.output_index_start
         end = self.model.output_index_end
@@ -450,39 +480,35 @@ class LightningModule(L.LightningModule):
         return output_batch
 
     def _reset_validation_trajectory(self):
-        """新しいデータ系列（Trajectory）に移行した際、時間軸や前のステップの予測キャッシュを初期化する"""
+        """次の軌跡に移り、前の予測と履歴を初期化する。"""
         self.current_val_trajectory += 1
         self.last_val_prediction = None
         self.last_previous_data_prediction = None
 
     def _make_prediction(self, batch, last_prediction, last_previous_data_prediction):
-        """時系列を自律的に進めるための予測一括オペレーション（自律回帰ロールアウトのコア）。"""
+        """前回の予測を入力に反映し、境界条件を適用した 1 ステップ先の値を返す。"""
         batch = batch.clone()
         
-        # 2ステップ目以降：前ステップでAI自身が弾き出した予測値を次の入力場へ上書きマッピング
+        # 2 ステップ目からは、前回の予測を現在値として入力する。
         if last_prediction is not None:
             batch.x[:, self.model.output_index_start : self.model.output_index_end] = (
                 last_prediction.detach()
             )
-            # 過去データ履歴のフィードバックが有効な場合、差分（微分値）を特定領域へフィードバック上書き
+            # 履歴を使う場合は、前回計算した時間差分も入力に反映する。
             if self.use_previous_data:
                 batch.x[:, self.previous_data_start : self.previous_data_end] = (
                     last_previous_data_prediction.detach()
                 )
                 
-        # 境界条件ノード（壁面、流入等）の位置を指し示すマスクをビルド
-        mask = build_mask(self.param, batch)
-        target = batch.y # 次の時刻の正解データ
+        target = batch.y
         current_output = batch.x[:, self.model.output_index_start : self.model.output_index_end]
 
-        # 評価モードで1ステップ先をシミュレーション推論
         with torch.no_grad():
             _, _, predicted_outputs = self.model(inputs=batch)
 
-        # 誤差累積の防波堤：AIモデルが境界領域に対して出力した予測値を、正解の固定条件値（流速0等）で強制上書きリセット
-        predicted_outputs[mask] = target[mask]
+        predicted_outputs = self._apply_boundary_overrides(batch, predicted_outputs)
         
-        # キャッシュの更新
+        # 次のステップに予測値を渡す。履歴用には予測値と現在値の差を取る。
         last_prediction = predicted_outputs
         if self.use_previous_data:
             last_previous_data_prediction = predicted_outputs - current_output
@@ -493,15 +519,13 @@ class LightningModule(L.LightningModule):
         )
 
     def validation_step(self, batch: Batch, batch_idx: int):
-        """時系列を最後まで自律回帰（Rollout）させて長期的な物理場の予測RMSE誤差を測る検証ステップ。"""
+        """次のフレームを予測し、ロールアウトの状態と誤差を更新する。"""
         batch = batch.to(self.device, non_blocking=True)
         
-        # 現在処理しているサンプルが、新しいTrajectory（ケース）に突入したかを検知してリセット
         if batch.traj_index > self.current_val_trajectory:
             self._reset_validation_trajectory()
             self.step_counter = 0
 
-        # 1ステップ先の予測と自律回帰キャッシュの更新
         (
             batch, predicted_outputs, target,
             self.last_val_prediction, self.last_previous_data_prediction,
@@ -511,15 +535,17 @@ class LightningModule(L.LightningModule):
 
         node_type = batch.x[:, self.model.node_type_index]
 
-        # エポック終了時の全累積RMSE算出のために予測とターゲットをプール
+        # エポック末尾で全ステップの RMSE をまとめて計算するため、予測と教師値を CPU に保持する。
         self.val_step_outputs.append(predicted_outputs.cpu())
         self.val_step_targets.append(target.cpu())
         
-        # 現在のステップ単体でのValidation Lossの計算とログ
-        val_loss = self.val_loss(target, predicted_outputs, node_type, masks=self.loss_masks)
+        val_loss = self.val_loss(
+            target, predicted_outputs, node_type, masks=self.loss_masks,
+            component_mask=self._prediction_component_mask(node_type),
+        )
         self.log("val_loss", val_loss, on_step=True, on_epoch=True, prog_bar=True)
 
-        # シミュレーションの最初のフレーム（t=0➔t=1）単体での精度（1step_rmse）を追跡記録
+        # 各軌跡の最初の予測だけを別に集計する。
         if self.step_counter == 0:
             squared_diff = (predicted_outputs - target) ** 2
             rmse = torch.sqrt(squared_diff.mean()).detach().cpu()
@@ -527,7 +553,7 @@ class LightningModule(L.LightningModule):
         self.step_counter += 1
 
     def _reset_validation_epoch_end(self):
-        """検証エポックの終了時に、次のエポックのために全ての累積バッファを完全に初期化する"""
+        """検証エポックの集計とロールアウト状態を初期化する。"""
         self.val_step_outputs.clear()
         self.val_step_targets.clear()
         self.current_val_trajectory = 0
@@ -537,17 +563,15 @@ class LightningModule(L.LightningModule):
         self.first_step_losses = []
 
     def on_validation_epoch_end(self):
-        """検証エポックの終了時に、プールされた時系列全体（全ロールアウト）に対する統合累積RMSEを算出して記録する。"""
+        """全ステップの RMSE と、各軌跡の初回予測 RMSE の平均を記録する。"""
         predicteds = torch.cat(self.val_step_outputs, dim=0)
         targets = torch.cat(self.val_step_targets, dim=0)
 
-        # 全シミュレーションの全ステップを通した累積の平均平方二乗誤差（RMSE）
         squared_diff = (predicteds - targets) ** 2
         all_rollout_rmse = torch.sqrt(squared_diff.mean()).item()
 
         self.log("val_all_rollout_rmse", all_rollout_rmse, on_step=False, on_epoch=True, prog_bar=True)
 
-        # 最初の1ステップ目だけの平均RMSE（初期微分の予測精度）をログ
         if self.first_step_losses:
             mean_first_step_loss = torch.stack(self.first_step_losses).mean().item()
             self.log("val_1step_rmse", mean_first_step_loss, on_epoch=True, prog_bar=True)
@@ -555,11 +579,10 @@ class LightningModule(L.LightningModule):
         self._reset_validation_epoch_end()
 
     def configure_optimizers(self):
-        """最適化アルゴリズム（AdamW）および線形ウォームアップ付きコサイン学習率スケジューラの設定。"""
+        """AdamW と、ウォームアップ付きコサイン学習率を設定する。"""
         opt = torch.optim.AdamW(
             self.parameters(), lr=self.learning_rate, weight_decay=0.0001, betas=(0.9, 0.95),
         )
-        # 指定された総ステップ数（num_steps）とウォームアップ長に沿って動的に学習率を上下させる
         sch = CosineWarmupScheduler(opt, warmup=self.warmup, max_iters=self.num_steps)
         return {
             "optimizer": opt,
@@ -576,7 +599,7 @@ class LightningModule(L.LightningModule):
         self.predict_timing_step = 0
 
     def _resolve_predict_field_slices(self) -> List[tuple[str, int, int]]:
-        """設定されたターゲット名とmeta情報から、出力テンソル上の範囲を求める。"""
+        """ターゲット名とメタデータから、各物理量が占める出力列を求める。"""
         dataset_params = self.param.get("dataset", {})
         targets = dataset_params.get("targets", [])
         meta_path = dataset_params.get("meta_path")
@@ -605,7 +628,7 @@ class LightningModule(L.LightningModule):
     def _update_predict_error_statistics(
         self, predicted_outputs: torch.Tensor, target: torch.Tensor
     ) -> None:
-        """推論1ステップ分の誤差を蓄積する。"""
+        """1 ステップの予測誤差を、全体・ケース・物理量・成分別に集計する。"""
         prediction = predicted_outputs.detach().float()
         target = target.detach().float()
 
@@ -658,7 +681,7 @@ class LightningModule(L.LightningModule):
             case_stats[squared_key] = case_stats.get(squared_key, 0.0) + float(field_squared.sum().cpu())
             case_stats[numel_key] = case_stats.get(numel_key, 0) + field_squared.numel()
 
-            # ベクトル物理量は軸ごとのRMSEも名前付きで集計する。
+            # ベクトル量は物理量全体に加え、軸ごとの RMSE も集計する。
             axis_names = ("x", "y", "z")
             if end - start > 1:
                 for axis_idx in range(min(end - start, len(axis_names))):
@@ -713,7 +736,7 @@ class LightningModule(L.LightningModule):
         self.predict_trajectory_step += 1
 
     def _save_predict_error_statistics(self) -> None:
-        """推論誤差をCSVへ保存し、集計値をログとWandBへ出力する。"""
+        """ステップ別・ケース別の誤差を CSV に保存し、全体の集計をログに記録する。"""
         if not self.predict_step_metrics or self.predict_global_numel == 0:
             logger.warning("推論誤差統計が空のため、集計をスキップします。")
             return
@@ -805,8 +828,7 @@ class LightningModule(L.LightningModule):
         for name, value in summary.items():
             logger.info(f"{name}: {value:.6e}")
 
-        # predictループではself.log()がサポートされていないため、
-        # Lightningのロガーを介してWandBへ集計値を直接記録する。
+        # 推論ループでは self.log を使えないため、ロガーに直接記録する。
         if self.logger is not None:
             self.logger.log_metrics(summary, step=self.global_step)
 
@@ -814,7 +836,7 @@ class LightningModule(L.LightningModule):
         logger.success(f"ケース別・物理量別RMSEを保存しました: {case_csv_path}")
 
     def _save_predict_timing_statistics(self) -> None:
-        """予測処理のみの実測時間（誤差計算・ファイル保存を除く）を保存する。"""
+        """誤差計算とファイル保存を除いた予測時間を、ステップ・ケース別に保存する。"""
         if not self.predict_step_timings:
             return
 
@@ -862,13 +884,13 @@ class LightningModule(L.LightningModule):
         logger.success(f"ケース別予測時間を保存しました: {case_path}")
 
     def on_predict_start(self) -> None:
-        """モデル配置後にGPUピーク統計をリセットし、推論中の最大使用量を計測する。"""
+        """モデルを配置した後、推論時のピークを測るために GPU のメモリ統計をリセットする。"""
         if self.device.type == "cuda":
             torch.cuda.synchronize(self.device)
             torch.cuda.reset_peak_memory_stats(self.device)
 
     def _save_predict_memory_statistics(self) -> None:
-        """推論中のPyTorch管理VRAMと、プロセス起動以降の最大RSSをMiBで保存する。"""
+        """PyTorch が管理する GPU メモリと、プロセスの最大常駐メモリを MiB で記録する。"""
         summary = {}
         if self.device.type == "cuda":
             torch.cuda.synchronize(self.device)
@@ -882,7 +904,7 @@ class LightningModule(L.LightningModule):
         except ImportError:
             logger.warning("この環境ではCPUの最大常駐メモリを取得できません。")
         else:
-            # Linuxのru_maxrssはKiB、macOSはbytes。子プロセスは含まない。
+            # ru_maxrss の単位は Linux で KiB、macOS でバイト。子プロセスは含まない。
             peak_rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
             summary["predict_process_peak_rss_mib"] = peak_rss / (
                 1024 ** 2 if sys.platform == "darwin" else 1024
@@ -905,21 +927,16 @@ class LightningModule(L.LightningModule):
         logger.success(f"最大メモリ使用量を保存しました: {memory_path}")
 
     def predict_step(self, batch: Batch):
-        """
-        純粋な推論実行（予測）ステップ。
-        検証時と異なり、正解データが無い未来（あるいは評価用データ）に対して
-        完全に自律回帰（Rollout）でシミュレーションを実行し、結果をファイル保存していく。
-        """
+        """1 ステップ先を予測し、時間と誤差を記録して結果を XDMF に保存する。"""
         batch = batch.to(self.device, non_blocking=True)
         if batch.traj_index > self.current_pred_trajectory:
             self._reset_prediction_trajectory()
 
-        # CUDAの非同期実行を同期し、予測処理のみの経過時間を計測する。
+        # 入力転送の完了を待ってから、GPU の予測処理を計測する。
         if self.device.type == "cuda":
             torch.cuda.synchronize(self.device)
         prediction_started = perf_counter()
 
-        # 予測の実行とキャッシュの自動更新
         (
             batch, predicted_outputs, target,
             self.last_pred_prediction, self.last_previous_data_pred_prediction,
@@ -937,18 +954,16 @@ class LightningModule(L.LightningModule):
         })
         self.predict_timing_step += 1
 
-        # 正解データが含まれる評価用推論では、誤差統計を逐次蓄積
         if target is not None:
             self._update_predict_error_statistics(predicted_outputs, target)
 
-        # 予測した流体格子状態を、指定されたフォルダ（prediction_save_path）へXDMF追記保存
         self._save_batch_to_xdmf(
             self._batch_with_prediction(batch, predicted_outputs),
             self.prediction_save_path,
             self._get_frame_savename(batch, self.current_pred_trajectory),
             timestep=self.timestep,
         )
-        # predict API expects a return value; return predicted outputs so trainer.predict() can collect them
+        # Trainer.predict が収集できるように、予測テンソルを返す。
         return predicted_outputs
 
     def _reset_predict_epoch_end(self):
@@ -975,20 +990,28 @@ class LightningModule(L.LightningModule):
         self._reset_predict_epoch_end()
 
     def on_save_checkpoint(self, checkpoint: dict):
-        """モデルをファイル（.ckpt）に保存する際、実験追跡の一貫性を保つため WandB の実行IDも内部にパックする。"""
+        """出力列の予測方式と W&B の実行 ID を保存する。"""
+        checkpoint["direct_output_indices"] = self.model.direct_output_indices
         if self.wandb_run_id is not None:
             checkpoint["wandb_run_id"] = self.wandb_run_id
         else:
             logger.warning("WandB の実行ID（run_id）が見つからないため、チェックポイントへのパッキングをスキップします。")
 
     def on_load_checkpoint(self, checkpoint):
-        """チェックポイントのロード時に、パックされていた WandB の実行IDを自動復元する。"""
+        """推論では保存済みの予測方式を復元し、学習再開時は設定と照合する。"""
+        saved_indices = tuple(checkpoint.get("direct_output_indices", ()))
+        if self.restore_checkpoint_output_mode:
+            if saved_indices != self.model.direct_output_indices:
+                logger.info(f"推論にはチェックポイントの direct_output_indices={list(saved_indices)} を使用します。")
+            self.model.set_direct_output_indices(saved_indices)
+        else:
+            self.model.check_checkpoint_output_indices(saved_indices)
         self.wandb_run_id = checkpoint.get("wandb_run_id", None)
 
     def _get_frame_savename(
         self, batch: Batch, traj_idx: int, prefix: str = "graph"
     ) -> str:
-        """メッシュデータをディスク保存する際のファイル名を決定する（固有IDがあればそれを使用、無ければ連番インデックス）。"""
+        """メッシュ ID があればファイル名に使い、省略時は軌跡番号を使う。"""
         if hasattr(batch, "id") and batch.id[0] is not None:
             return f"{prefix}_{batch.id[0]}"
         else:

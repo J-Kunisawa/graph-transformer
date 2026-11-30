@@ -1,0 +1,2 @@
+2026-05-26 05:53:52.980 | INFO     | __main__:main:82 - Opening training parameters from /mnt/graph-physics/graphphysics/training_config/param_gnn.json
+2026-05-26 05:53:52.980 | ERROR    | __main__:main:87 - 設定JSONファイルの読み込みに失敗しました: [Errno 2] No such file or directory: '/mnt/graph-physics/graphphysics/training_config/param_gnn.json'

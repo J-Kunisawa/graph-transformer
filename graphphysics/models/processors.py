@@ -1,5 +1,3 @@
-import os
-import sys
 from typing import Dict, Optional
 
 import torch
@@ -12,9 +10,11 @@ import graphphysics.models.transolver as Transolver
 from graphphysics.models.eagle import EagleMeshTransformer, clusters_from_labels
 from graphphysics.models.layers import (
     GraphNetBlock,
+    HAS_DGL_SPARSE,
     TemporalAttention,
     Transformer,
     build_mlp,
+    dglsp,
 )
 from graphphysics.utils.nodetype import NodeType
 from graphphysics.utils.torch_graph import (
@@ -24,53 +24,9 @@ from graphphysics.utils.torch_graph import (
     merge_edge_indices,
 )
 
-# --- 外部高速化ライブラリ (DGL Sparse) のロードと動的フォールバック制御 ---
-try:
-    import dgl.sparse as dglsp
-    HAS_DGL_SPARSE = True
-except ImportError as e:
-    HAS_DGL_SPARSE = False
-    dglsp = None
-    logger.critical(
-        f"DGLのインポートに失敗しました。Transformerアーキテクチャは自動的に torch_geometric.TransformerConv にフォールバックします。理由: {e}"
-    )
-    
-    # 環境変数またはユーザー入力により、DGLなしでの訓練続行を承認するか確認
-    assume_no_dgl = os.getenv("GRAPH_PHYSICS_ASSUME_NO_DGL", "").strip().lower()
-    if assume_no_dgl in {"1", "true", "yes", "y"}:
-        logger.warning(
-            "GRAPH_PHYSICS_ASSUME_NO_DGL が設定されています。torch_geometric.TransformerConv を使用して処理を続行します。"
-        )
-    else:
-        prompt = (
-            "DGLなしで学習を起動しようとしています。Transformerモデルは代替として "
-            "torch_geometric.TransformerConv を使用します。よろしいですか？ "
-            "続行する場合は 'Y'、学習をキャンセルする場合は 'N' を入力してください: "
-        )
-        while True:
-            try:
-                response = input(prompt)
-            except EOFError:
-                logger.critical(
-                    "ユーザー入力を受け取れませんでした。対話をスキップするには環境変数 GRAPH_PHYSICS_ASSUME_NO_DGL=1 を設定してください。"
-                )
-                sys.exit(1)
-            response = response.strip().lower()
-            if response == "y":
-                break
-            if response == "n":
-                sys.exit(1)
-            print("Y または N でお答えください。")
-
 
 class EncodeProcessDecode(nn.Module):
-    """
-    Encode-Process-Decode (EPD) モデル (MeshGraphNetベース)。
-    
-    1. Encoder: ノード場、エッジ場の生特徴量を独立した高次元潜在空間に写像する。
-    2. Processor: グラフネットワークブロックを複数回（message_passing_num回）重ね、周辺メッシュとの物理通信を行う。
-    3. Decoder: 最終的な潜在特徴量から、目的の物理変化量（時間微分値等）を解き放つ。
-    """
+    """MeshGraphNet に基づくモデル。ノードとエッジを符号化し、複数層でメッセージを伝えてから出力を作る。"""
     def __init__(
         self,
         message_passing_num: int,
@@ -97,13 +53,11 @@ class EncodeProcessDecode(nn.Module):
         self.rope_axes = rope_pos_dimension
         self.rope_base = rope_base
         
-        # 空間回転位置埋め込み（RoPE）の次元チェック
         if self.use_rope and self.rope_axes not in (2, 3):
             raise ValueError(
                 "use_rope_embeddings=True の場合、rope_pos_dimension は 2 または 3 である必要があります。"
             )
             
-        # 時間補正アテンションブロックの設定とバックエンド警告
         if self.use_temporal_block and not HAS_DGL_SPARSE:
             logger.warning(
                 "use_temporal_block=True ですが DGL sparse バックエンドが利用できません。 "
@@ -115,7 +69,7 @@ class EncodeProcessDecode(nn.Module):
             else None
         )
 
-        # 特徴量のエンコーダ・デコーダMLPの構築（only_processor=True の場合はスキップ）
+        # only_processor では、あらかじめ符号化した特徴量を受け取り、デコードも省く。
         if not self.only_processor:
             self.nodes_encoder = build_mlp(
                 in_size=node_input_size, hidden_size=hidden_size, out_size=hidden_size,
@@ -123,12 +77,11 @@ class EncodeProcessDecode(nn.Module):
             self.edges_encoder = build_mlp(
                 in_size=edge_input_size, hidden_size=hidden_size, out_size=hidden_size,
             )
-            # デコーダの最終層には物理量を出力するため正規化層（layer_norm）をかけない
+            # 予測値の尺度を保つため、デコーダの出力は正規化しない。
             self.decode_module = build_mlp(
                 in_size=hidden_size, hidden_size=hidden_size, out_size=output_size, layer_norm=False,
             )
 
-        # プロセッサコア（Message Passing レイヤー群）のディープスタック構築
         self.processor_list = nn.ModuleList(
             [
                 GraphNetBlock(
@@ -147,14 +100,13 @@ class EncodeProcessDecode(nn.Module):
         edge_index = graph.edge_index
         adj = None
 
-        # 1. 前置エンコード処理
         if self.only_processor:
             x, edge_attr = graph.x, graph.edge_attr
         else:
             x = self.nodes_encoder(graph.x)
             edge_attr = self.edges_encoder(graph.edge_attr)
 
-        # DGL Sparse用の疎行列隣接関係オブジェクトの動的生成
+        # 時間補正に渡すメッシュの接続を疎行列に変換する。
         if self.use_temporal_block and HAS_DGL_SPARSE:
             val = torch.ones(edge_index.size(1), dtype=x.dtype, device=x.device)
             adj = dglsp.spmatrix(indices=edge_index, val=val, shape=(x.size(0), x.size(0)))
@@ -162,7 +114,6 @@ class EncodeProcessDecode(nn.Module):
         prev_x = x
         last_x = x
         
-        # 空間RoPEおよびGatingに必要なオプション属性をグラフから抽出
         pos = getattr(graph, "pos", None) if self.use_rope else None
         if self.use_rope and pos is None:
             raise ValueError(
@@ -170,9 +121,8 @@ class EncodeProcessDecode(nn.Module):
             )
         phi = getattr(graph, "phi", None) if self.use_gate else None
         
-        # 2. メッセージパッシング・ループの実行
         for block in self.processor_list:
-            prev_x = x # 1つ前のブロック出力を記憶（時間アテンション用）
+            prev_x = x  # 時間補正用に最終ブロックの直前の特徴量を保持する。
             x, edge_attr = block(
                 x,
                 edge_index,
@@ -180,17 +130,16 @@ class EncodeProcessDecode(nn.Module):
                 pos=pos,
                 phi=phi,
             )
-            last_x = x # 最新のブロック出力を更新
+            last_x = x
 
-        # 3. 必要に応じて時間補正クロスアテンションを適用
         if self.use_temporal_block and self.temporal_block is not None:
             x = self.temporal_block(
                 prev_x,
                 last_x,
                 adj if HAS_DGL_SPARSE else None,
+                batch=getattr(graph, "batch", None),
             )
 
-        # 4. 後置デコード処理（最終物理量の出力）
         if self.only_processor:
             return x
         else:
@@ -199,12 +148,7 @@ class EncodeProcessDecode(nn.Module):
 
 
 class EncodeTransformDecode(nn.Module):
-    """
-    Encode-Transform-Decode モデル。
-    
-    メッセージパッシングの代わりに Transformer (自己アテンション) ブロックを用いて、
-    メッシュ内の長距離・大域的な空間相互作用を直接計算するアーキテクチャ。
-    """
+    """メッシュのエッジに沿った自己アテンションでノード特徴量を更新する。"""
     def __init__(
         self,
         message_passing_num: int,
@@ -228,7 +172,7 @@ class EncodeTransformDecode(nn.Module):
         self.only_processor = only_processor
         self.d = output_size
         
-        # TransformerでのRoPEは、DGL Sparseによる隣接マスク処理が走る場合のみ有効化可能
+        # このモデルでは、RoPE を DGL Sparse の実装で使用する。
         self.use_rope_embeddings = use_rope_embeddings and HAS_DGL_SPARSE
         self.use_gated_attention = use_gated_attention
         self._requested_rope = use_rope_embeddings
@@ -274,9 +218,7 @@ class EncodeTransformDecode(nn.Module):
                 in_size=hidden_size, hidden_size=hidden_size, out_size=output_size, layer_norm=False,
             )
 
-        # バックエンドの有無によって、生成するアテンションレイヤーを根底から分岐させる
         if HAS_DGL_SPARSE:
-            # DGL環境：高性能なカスタムSparse Transformerブロックを配置
             self.processor_list = nn.ModuleList(
                 [
                     Transformer(
@@ -294,21 +236,21 @@ class EncodeTransformDecode(nn.Module):
                 ]
             )
         else:
-            # 非DGL環境：PyTorch Geometric標準の MessagePassing型グラフアテンション（TransformerConv）で代用
+            # DGL Sparse が使えない場合は、PyTorch Geometric の TransformerConv に切り替える。
+            logger.warning("DGL Sparse が利用できないため TransformerConv を使用します。")
             self.processor_list = nn.ModuleList(
                 [
                     TransformerConv(
                         in_channels=hidden_size,
                         out_channels=hidden_size,
                         heads=num_heads,
-                        concat=False, # 各ヘッド出力を結合せず平均化する設定
-                        beta=True,   # 残差接続用のスケーリング因数を有効化
+                        concat=False,  # ヘッドの出力を平均する。
+                        beta=True,  # 学習可能な重みで残差を混ぜる。
                     )
                     for _ in range(message_passing_num)
                 ]
             )
 
-        # DGLがないために機能がオミットされる場合の警告ログ群
         if self._requested_rope and not HAS_DGL_SPARSE:
             logger.warning("use_rope_embeddings=True ですが DGL sparse バックエンドがないため、RoPEは無視されます。")
         if use_gated_attention and not HAS_DGL_SPARSE:
@@ -325,7 +267,7 @@ class EncodeTransformDecode(nn.Module):
     def _parse_dilation_config(
         self, raw_config
     ) -> Dict[int, Dict[int, int]]:
-        """Dilation設定を layer -> head -> hop の対応へ正規化する。"""
+        """Dilation の指定を、層とヘッドごとのホップ数に変換する。"""
         if raw_config is None:
             return {}
         configs = raw_config if isinstance(raw_config, list) else [raw_config]
@@ -381,7 +323,7 @@ class EncodeTransformDecode(nn.Module):
     def _build_attention_edge_indices(
         self, graph: Data, num_nodes: int
     ) -> tuple[torch.Tensor, Dict[int, torch.Tensor]]:
-        """通常head用と各Dilation hop用の疎なedge_indexをforwardごとに構築する。"""
+        """通常ヘッド用と Dilation 用のエッジを、順伝播ごとに作る。"""
         base_edges = graph.edge_index.to(dtype=torch.long)
         batch = getattr(graph, "batch", None)
         random_edges = generate_random_edges(
@@ -455,7 +397,7 @@ class EncodeTransformDecode(nn.Module):
                     f"要求されたRoPE軸数 {self.rope_pos_dimension} に対し、"
                     f"入力の座標次元数が {pos.size(-1)} と不足しています。"
                 )
-            # 元の物理座標は変更せず、RoPEに使う軸だけを代表長さで無次元化する。
+            # RoPE に使う座標軸を代表長さで割って無次元化する。
             pos = pos[..., : self.rope_pos_dimension] / self.rope_length_scale
 
         prev_x = x
@@ -465,9 +407,8 @@ class EncodeTransformDecode(nn.Module):
             graph, num_nodes=x.shape[0]
         )
 
-        # バックエンドに応じた条件分岐型のレイヤー順伝播
         if HAS_DGL_SPARSE:
-            # DGL Sparseによる疎行列形式でのアテンションループ
+            # DGL Sparse ではヘッドごとに異なる接続を使える。
             regular_adj = self._to_dgl_adjacency(regular_edges, x)
             dilated_adjs = {
                 hop: self._to_dgl_adjacency(edges, x)
@@ -485,7 +426,7 @@ class EncodeTransformDecode(nn.Module):
                 last_x = block(prev_x, layer_adj, pos=pos)
                 x = last_x
         else:
-            # PyGによるトポロジーエッジインデックス形式でのメッセージ集約型アテンションループ
+            # TransformerConv では、各層の全ヘッドで同じ接続を使う。
             for layer_index, block in enumerate(self.processor_list):
                 layer_edges = regular_edges
                 head_hops = self.layer_head_hops.get(layer_index)
@@ -501,7 +442,7 @@ class EncodeTransformDecode(nn.Module):
                 x = last_x
 
         if self.use_temporal_block and self.temporal_block is not None:
-            x = self.temporal_block(prev_x, last_x, adj)
+            x = self.temporal_block(prev_x, last_x, adj, batch=getattr(graph, "batch", None))
 
         if self.only_processor:
             return x
@@ -511,12 +452,7 @@ class EncodeTransformDecode(nn.Module):
 
 
 class TransolverProcessor(nn.Module):
-    """
-    外部先進モデル「Transolver++」をリポジトリのパイプラインに適応させるためのラッパークラス。
-    
-    Transolverは、メッシュ全体の物理場をスライス（量子化）して、大規模な3D幾何でも
-    高精度かつ高速に解く物理特化型Transformer。
-    """
+    """Transolver++ がグラフごとにスライストークンを作るよう、PyG の入力を整形する。"""
     def __init__(
         self,
         message_passing_num: int,
@@ -537,11 +473,8 @@ class TransolverProcessor(nn.Module):
     ):
         super().__init__()
         self.hidden_size = hidden_size
-        self.use_rope_embeddings = use_rope_embeddings
-
-        # 内部でオリジナルの Transolver モデル構造を組み上げ、全設定を転送
         self.model = Transolver.Model(
-            space_dim=0, # 入力特徴量内で位置と場が融合されているため0に初期化
+            space_dim=0,  # 物理量は fun_dim に含め、座標は別に渡す。
             n_layers=message_passing_num,
             n_hidden=hidden_size,
             dropout=dropout,
@@ -561,39 +494,27 @@ class TransolverProcessor(nn.Module):
         )
 
     def forward(self, graph: Data) -> torch.Tensor:
-        """
-        PyGの Data 構造（2次元フラット）を、Transolverが要求する
-        バッチ次元（B=1）を含んだ3次元テンソルに拡張して推論を通す。
-        """
-        # (NumNodes, FeatureDim) -> (1, NumNodes, FeatureDim) に次元拡張
-        x_batched = graph.x.unsqueeze(0)  
-        pos_batched = (
-            graph.pos.unsqueeze(0) if graph.pos is not None else None
-        )  # (1, NumNodes, 3)
-        
-        condition = None  # グローバル条件ベクトル（現状は未使用のプレースホルダー）
-        
-        if self.use_rope_embeddings and pos_batched is None:
-            raise ValueError(
-                "use_rope_embeddings=True の場合、入力グラフに `pos` 属性が必要です。"
-            )
+        """バッチ内のグラフを個別に処理し、元のノード順で出力を連結する。"""
+        batch = getattr(graph, "batch", None)
+        pos = graph.pos
+        if batch is None or batch.numel() == 0:
+            local_pos = None if pos is None else pos.unsqueeze(0)
+            return self.model(graph.x.unsqueeze(0), local_pos, None)[0]
 
-        # オリジナルモデルの順伝播を実行
-        out = self.model.forward(x_batched, pos_batched, condition)
-        
-        # 出力を元のフラットな形状に戻す (1, NumNodes, OutDim) -> (NumNodes, OutDim)
-        out = out.squeeze(0)  
-        return out
+        _, counts = torch.unique_consecutive(batch, return_counts=True)
+        outputs = []
+        start = 0
+        for count in counts.tolist():
+            end = start + count
+            local_pos = None if pos is None else pos[start:end].unsqueeze(0)
+            outputs.append(self.model(graph.x[start:end].unsqueeze(0), local_pos, None)[0])
+            start = end
+        return torch.cat(outputs, dim=0)
 
 
 class EagleProcessor(nn.Module):
-    """PyG adapter for the EAGLE mesh transformer.
-
-    Each graph in a PyG batch is processed independently so global cluster
-    attention never mixes nodes from different simulations. If ``graph``
-    contains a one-dimensional ``cluster`` attribute, those labels are used as
-    the precomputed partition. Otherwise deterministic spatial clusters are
-    built from ``graph.pos``.
+    """PyG の各グラフを独立に EAGLE へ渡す。
+    cluster があればそのラベルを使い、省略時は pos からクラスタを作る。
     """
 
     def __init__(
@@ -630,13 +551,13 @@ class EagleProcessor(nn.Module):
 
     @property
     def nodes_encoder(self) -> nn.Module:
-        """Expose the encoder under the standard GraphPhysics hook name."""
+        """ノードエンコーダを、学習側のフックが参照する名前で公開する。"""
 
         return self.model.encoder.node_encoder
 
     @property
     def decode_module(self) -> nn.Module:
-        """Expose the output head under the standard GraphPhysics hook name."""
+        """出力ヘッドを、学習側のフックが参照する名前で公開する。"""
 
         return self.model.retriever.output_mlp
 

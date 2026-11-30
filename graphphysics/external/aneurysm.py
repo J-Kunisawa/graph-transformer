@@ -24,45 +24,33 @@ def aneurysm_node_type(graph: Data) -> torch.Tensor:
 
 
 def build_features(graph: Data) -> Data:
-    device = graph.x.device
     node_type = aneurysm_node_type(graph)
 
     current_velocity = graph.x[:, 0:3]
-    target_velocity = graph.y[:, 0:3]
 
     if getattr(graph, "previous_data", None) is not None:
         if isinstance(graph.previous_data, dict):
-            previous_velocity = torch.tensor(graph.previous_data["Vitesse"], device=device)[:, 0:3]
+            previous_velocity = torch.as_tensor(graph.previous_data["Vitesse"]).to(current_velocity)[:, :3]
         else:
             previous_velocity = graph.previous_data[:, 0:3]
     else:
-        previous_velocity = current_velocity.clone()
+        previous_velocity = current_velocity
 
     acceleration = current_velocity - previous_velocity
-    next_acceleration = target_velocity - current_velocity
-
-    not_inflow_mask = node_type != NodeType.INFLOW
-    next_acceleration[not_inflow_mask] = 0
-    next_acceleration_unique = next_acceleration.unique()
-
-    mean_next_accel = torch.ones(node_type.shape, device=device) * torch.mean(
-        next_acceleration_unique
-    )
-    min_next_accel = torch.ones(node_type.shape, device=device) * torch.min(
-        next_acceleration_unique
-    )
-    max_next_accel = torch.ones(node_type.shape, device=device) * torch.max(
-        next_acceleration_unique
-    )
+    # 観測済みの流入速度の差分を要約し、入力特徴量に加える。
+    inflow_acceleration = acceleration[node_type == NodeType.INFLOW]
+    inflow_stats = acceleration.new_zeros(3)
+    if inflow_acceleration.numel():
+        inflow_stats = torch.stack([
+            inflow_acceleration.mean(), inflow_acceleration.min(), inflow_acceleration.max(),
+        ])
 
     graph.x = torch.cat(
         (
             graph.x,
             acceleration,
             graph.pos,
-            mean_next_accel.unsqueeze(1),
-            min_next_accel.unsqueeze(1),
-            max_next_accel.unsqueeze(1),
+            inflow_stats.expand(graph.num_nodes, -1),
             node_type.unsqueeze(1),
         ),
         dim=1,

@@ -21,7 +21,7 @@ from graphphysics.models.processors import (
     TransolverProcessor,
 )
 from graphphysics.models.simulator import Simulator
-from graphphysics.utils.loss import LossType, MultiLoss
+from graphphysics.utils.loss import ComponentL2Loss, LossType, MultiLoss
 from graphphysics.utils.nodetype import NodeType
 
 
@@ -37,11 +37,7 @@ def get_preprocessing(
         Union[Callable[[Data], Data], List[Callable[[Data], Data]]]
     ] = None,
 ):
-    """
-    設定パラメータに基づいてグラフの「前処理・データ拡張パイプライン（T.Compose）」を動的に構築する。
-    ガウスノイズパラメータや、障害物・流体間の相互作用を解くための絶対座標パラメータをパースする。
-    """
-    # 1. カリキュラム学習やロバスト性向上のためのガウスノイズパラメータの抽出
+    """設定から、ノイズ付加やワールド座標処理を含むグラフ前処理を組み立てる。"""
     preprocessing_params = param.get("transformations", {}).get("preprocessing", {})
     noise_scale = preprocessing_params.get("noise", 0)
     noise_parameters = None
@@ -51,10 +47,9 @@ def get_preprocessing(
             "noise_index_start": preprocessing_params.get("noise_index_start"),
             "noise_index_end": preprocessing_params.get("noise_index_end"),
             "noise_scale": noise_scale,
-            "node_type_index": param["index"]["node_type_index"], # 壁等の境界を除外するためのインデックス
+            "node_type_index": param["index"]["node_type_index"],  # ノイズから境界ノードを除くための種別列
         }
 
-    # 2. 移動する障害物等との幾何関係を解くための絶対座標パラメータの抽出
     world_pos_params = param.get("transformations", {}).get("world_pos_parameters", {})
     world_pos_parameters = None
     if world_pos_params.get("use", False):
@@ -62,9 +57,10 @@ def get_preprocessing(
             "world_pos_index_start": world_pos_params.get("world_pos_index_start"),
             "world_pos_index_end": world_pos_params.get("world_pos_index_end"),
             "node_type_index": param["index"]["node_type_index"],
+            "radius": world_pos_params.get("radius", 0.03),
+            "source": world_pos_params.get("source", "features"),
         }
 
-    # 共通前処理モジュール (preprocessing.py) の build_preprocessing 関数へ丸投げして統合
     return build_preprocessing(
         noise_parameters=noise_parameters,
         world_pos_parameters=world_pos_parameters,
@@ -75,16 +71,12 @@ def get_preprocessing(
 
 
 def get_model(param: Dict[str, Any], only_processor: bool = False):
-    """
-    設定JSONのパラメータを解析し、指定された演算コアモデル（GNN / Transformer / Transolver）を
-    適切な内部パラメータ、活性化関数、省メモリモードに同期させた上でインスタンス化して返す。
-    """
+    """設定されたモデルを作り、活性化関数と省メモリ設定を反映する。"""
     model_type = param.get("model", {}).get("type", "")
     
-    # 物理特徴量の次元数に、ノード属性のワンホットベクトル（NodeType.SIZE）の次元を自動加算結合
+    # 物理特徴量にワンホット表現のノード種別を追加する。
     node_input_size = param["model"]["node_input_size"] + NodeType.SIZE
     
-    # 各種設定フラグの抽出
     use_silu = param.get("model", {}).get("use_silu_activation", False)
     training_params = param.get("training", {})
     enable_vram_optimizations = training_params.get("enable_vram_optimizations", False)
@@ -127,13 +119,11 @@ def get_model(param: Dict[str, Any], only_processor: bool = False):
         "adjacency_augmentation", param.get("adjacency_augmentation", {})
     )
     
-    # グローバル共通レイヤー(layers.py)の状態フラグを瞬時に書き換えて同期
+    # レイヤーの構築前に、共通の活性化関数と省メモリ設定を切り替える。
     set_use_silu_activation(use_silu)
     set_memory_optimized_training(enable_vram_optimizations)
 
-    # --- アーキテクチャの種類によるファクトリ分岐 ---
     if model_type == "epd":
-        # メッセージパッシングGNN (MeshGraphNetスタイル)
         return EncodeProcessDecode(
             message_passing_num=param["model"]["message_passing_num"],
             node_input_size=node_input_size,
@@ -149,7 +139,6 @@ def get_model(param: Dict[str, Any], only_processor: bool = False):
             use_temporal_block=use_temporal_block,
         )
     elif model_type == "transformer":
-        # 自己アテンション空間モデル (DGL Sparse / PyG TransformerConv)
         return EncodeTransformDecode(
             message_passing_num=param["model"]["message_passing_num"],
             node_input_size=node_input_size,
@@ -166,7 +155,6 @@ def get_model(param: Dict[str, Any], only_processor: bool = False):
             adjacency_augmentation=adjacency_augmentation,
         )
     elif model_type == "transolver":
-        # 統一幾何グリッド・スライストークンPDE基盤モデル (Transolver++)
         return TransolverProcessor(
             message_passing_num=param["model"]["message_passing_num"],
             node_input_size=node_input_size,
@@ -185,7 +173,6 @@ def get_model(param: Dict[str, Any], only_processor: bool = False):
             use_temporal_block=use_temporal_block,
         )
     elif model_type == "eagle":
-        # EAGLE: cluster pooling -> global attention -> graph retrieval
         model_params = param["model"]
         return EagleProcessor(
             message_passing_num=model_params["message_passing_num"],
@@ -206,10 +193,7 @@ def get_model(param: Dict[str, Any], only_processor: bool = False):
 
 
 def get_simulator(param: Dict[str, Any], model, device: torch.device) -> Simulator:
-    """
-    構築された演算コアモデルをラップし、データの時間積分・残差処理・標準化を制御する
-    統合シミュレータ環境 (Simulator) を生成する。
-    """
+    """モデルを、入出力の標準化と予測方式を管理する Simulator で包む。"""
     node_input_size = param["model"]["node_input_size"] + NodeType.SIZE
 
     return Simulator(
@@ -223,6 +207,7 @@ def get_simulator(param: Dict[str, Any], model, device: torch.device) -> Simulat
         node_type_index=param["index"]["node_type_index"],
         model=model,
         device=device,
+        direct_output_indices=param["model"].get("direct_output_indices", ()),
     )
 
 
@@ -239,10 +224,7 @@ def get_dataset(
     max_nodes_per_partition: int = None,
     multi_step_steps: int = 1,
 ):
-    """
-    設定パラメータに準拠したデータセットインスタンスを構築する。
-    ファイル形式のパース、K-hop長距離接続の幾何属性判定、訓練/テストデータのパスの安全切り替えを担う。
-    """
+    """指定したデータ分割と形式に対応するデータセットを作る。"""
     dataset_params = param.get("dataset", {})
     targets = dataset_params.get("targets", [])
     if len(targets) == 0:
@@ -251,33 +233,39 @@ def get_dataset(
     khop = dataset_params.get("khop", 1)
     new_edges_ratio = dataset_params.get("new_edges_ratio", 0)
     extension = dataset_params.get("extension", "")
-    train_path = dataset_params["train_path"]
-    val_path = dataset_params["val_path"]
-    test_path = dataset_params["test_path"]
+    legacy_train_key = {"h5": "h5_path", "xdmf": "xdmf_folder"}.get(extension)
+    if legacy_train_key is None:
+        raise ValueError(f"データセットの拡張子形式 '{extension}' はサポートされていません。")
+    train_path = dataset_params.get("train_path") or dataset_params.get(legacy_train_key)
+    val_path = dataset_params.get("val_path") or dataset_params.get("valid_path")
+    test_path = dataset_params.get("test_path")
+    if train_path:
+        for key, path in (("val_path", val_path), ("test_path", test_path)):
+            if path and os.path.realpath(path) == os.path.realpath(train_path):
+                raise ValueError(f"dataset.{key} と訓練用のパスには別のデータを指定してください。")
 
-    if test_path == train_path:
-        raise ValueError(f"訓練用パスとテスト用パスに、全く同じファイルパス（ {train_path} ）を指定することはできません。")
-
-    # 選択ルール:
-    # - 明示的に use_test=True の場合は test_path を使用
-    # - それ以外で switch_to_val=True の場合は val_path を使用
-    # - それ以外は train_path を使用
+    # データ分割の優先順はテスト、検証、学習。
     if use_test:
         dataset_path = test_path
+        path_key = "test_path"
         meta_key = "test_meta_path"
     elif switch_to_val:
         dataset_path = val_path
+        path_key = "val_path"
         meta_key = "val_meta_path"
     else:
         dataset_path = train_path
+        path_key = "train_path"
         meta_key = "train_meta_path"
+    if not dataset_path:
+        raise ValueError(f"選択したデータ分割に dataset.{path_key} を指定してください。")
 
-    # 分割ごとのメタファイルを優先し、未指定なら従来の共通設定を使用する。
+    # 分割専用のメタデータがなければ共通のメタデータを使う。
     meta_path = dataset_params.get(meta_key) or dataset_params.get("meta_path")
     if not meta_path:
         raise ValueError(f"dataset.{meta_key} または dataset.meta_path を指定してください。")
 
-    # K-hop長距離通信時、絶対座標に基づく特徴生成を行うか幾何判定
+    # K-hop の処理で必要に応じてワールド座標の列範囲を渡す。
     world_pos_parameters = None
     if khop > 1:
         transformations = param.get("transformations", {})
@@ -286,7 +274,6 @@ def get_dataset(
             if wpp.get("use", False):
                 world_pos_parameters = wpp
 
-    # --- 拡張子による具体的なデータセットクラスへの分岐マッピング ---
     if extension == "h5":
         dataset = H5Dataset(
             h5_path=dataset_path, meta_path=meta_path, targets=targets,
@@ -296,7 +283,7 @@ def get_dataset(
             use_partitioning=use_partitioning, num_partitions=num_partitions,
             max_nodes_per_partition=max_nodes_per_partition,
         )
-    elif extension == "xdmf":
+    else:
         dataset = XDMFDataset(
             xdmf_folder=dataset_path, meta_path=meta_path, targets=targets,
             preprocessing=preprocessing, masking_ratio=masking_ratio, khop=khop,
@@ -304,18 +291,26 @@ def get_dataset(
             use_previous_data=use_previous_data, use_partitioning=use_partitioning,
             num_partitions=num_partitions, max_nodes_per_partition=max_nodes_per_partition,
         )
-    else:
-        raise ValueError(f"データセットの拡張子形式 '{extension}' はサポートされていません。")
 
     if multi_step_steps > 1:
         return MultiStepDataset(dataset, steps=multi_step_steps)
     return dataset
 
+def get_history_options(param, enabled=None, start=None, end=None):
+    index = param["index"]
+    start = index.get("previous_data_start") if start is None else start
+    end = index.get("previous_data_end") if end is None else end
+    if enabled is None:
+        enabled = param["model"].get("use_previous_data", False)
+    if enabled and (start is None or end is None or start < 0 or end - start != param["model"]["output_size"]):
+        raise ValueError("履歴を使用する場合、出力と同じ幅の previous_data_start/end を指定してください。")
+    if enabled and start < index["output_index_end"] and end > index["output_index_start"]:
+        raise ValueError("履歴の列範囲と現在値の出力列範囲は重複できません。")
+    return enabled, start, end
+
+
 def get_num_workers(param: Dict[str, Any], default_num_workers: int) -> int:
-    """
-    データファイル形式の特性に応じて、DataLoaderに割り当てる最適な並列CPU子プロセス（ワーカー）数を決定する。
-    (将来的なH5固有のロック競合調整などのための拡張用プレースホルダー)
-    """
+    """対応するデータ形式なら、指定されたワーカー数を返す。"""
     dataset_params = param.get("dataset", {})
     extension = dataset_params.get("extension", "")
     if extension in {"h5", "xdmf"}:
@@ -325,37 +320,41 @@ def get_num_workers(param: Dict[str, Any], default_num_workers: int) -> int:
 
 
 def get_loss(param: Dict[str, Any], **kwargs):
-    """
-    損失関数を初期化パースする。
-    複数の損失が指定されている場合は、重み（weights）をブレンドした MultiLoss オブジェクトを全自動生成する。
-    """
+    """設定から損失を作る。複数の損失を指定した場合は重み付きで合算する。"""
     try:
-        _ = param["loss"]
+        loss_params = param["loss"]
     except KeyError:
         logger.info("損失関数（loss）の指定が無いため、デフォルトの L2Loss（MSE）へフォールバックします。")
         return LossType.L2LOSS.value(**kwargs), LossType.L2LOSS.name
 
-    # リスト内に複数のロスタイプが指定されている場合（例：L2誤差 ＋ 勾配誤差 ＋ 発散誤差 = 物理情報駆動）
-    if len(param["loss"]["type"]) > 1:
-        losses = [LossType[t.upper()].value(**kwargs) for t in param["loss"]["type"]]
-        losses_names = [LossType[t.upper()].name for t in param["loss"]["type"]]
-        weights = param["loss"]["weights"] # 各ロスの重み（ブレンド比率）
-        
-        # 複合マルチロスオブジェクトとしてカプセル化して返す
-        return MultiLoss(losses, weights), losses_names
-    else:
-        # 単一ロスの通常モード
-        loss = LossType[param["loss"]["type"][0].upper()]
-        return loss.value(**kwargs), loss.name
+    names = loss_params.get("type")
+    if not isinstance(names, list) or not names or any(not isinstance(name, str) for name in names):
+        raise ValueError("loss.type には損失名の空でないリストを指定してください。")
+    loss_types = [LossType[name.upper()] for name in names]
+    weights = loss_params.get("weights")
+    if (weights is not None or len(loss_types) > 1) and (
+        not isinstance(weights, list) or len(weights) != len(loss_types)
+    ):
+        raise ValueError("loss.type と loss.weights は同じ長さで指定してください。")
+    use_component_weights = "component_weights" in loss_params
+    if use_component_weights and LossType.L2LOSS not in loss_types:
+        raise ValueError("loss.component_weights を使うには loss.type に l2loss が必要です。")
+
+    losses = [
+        ComponentL2Loss(loss_params["component_weights"], **kwargs)
+        if loss_type is LossType.L2LOSS and use_component_weights
+        else loss_type.value(**kwargs)
+        for loss_type in loss_types
+    ]
+    loss_names = [loss_type.name for loss_type in loss_types]
+    if len(losses) > 1:
+        return MultiLoss(losses, weights), loss_names
+    return losses[0], loss_names[0]
 
 
 def get_gradient_method(param: Dict[str, Any], **kwargs) -> str:
-    """
-    メッシュ上で物理情報損失（PINNロス）を解く際の、空間数値微分手法（有限差分か最小二乗か）の設定をパースする。
-    """
-    try:
-        gradient_method = param["loss"]["gradient_method"]
-    except KeyError:
-        logger.info("空間微分計算法（gradient_method）の指定はありません。")
-        gradient_method = None
+    """物理損失に使う勾配の計算方法を返す。既定は有限差分法。"""
+    gradient_method = param.get("loss", {}).get("gradient_method") or "finite_diff"
+    if gradient_method not in {"finite_diff", "least_squares"}:
+        raise ValueError(f"未知の勾配計算手法です: {gradient_method}")
     return gradient_method

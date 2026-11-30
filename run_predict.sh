@@ -1,32 +1,28 @@
 #!/usr/bin/env bash
 
-# ==============================================================================
-#  Cylinder Flow GNN Inference & Rollout Export Script (2026)
-#  - 学習済みモデルを用いた完全自律回帰（時系列予測）と結果のエクスポート
-# ==============================================================================
+# 学習済みモデルで円柱周りの流れを時系列予測し、結果を保存する。
 
-# エラー発生時にスクリプトを安全に即時停止させる設定
+# 推論コマンドが失敗したら、ログを tee で保存する場合も停止する。
 set -e
 set -o pipefail
 
-# --- 1. パスと基本環境の設定 ---
-PROJECT_ROOT="/workspace" # 実際の環境の絶対パスに合わせて適宜変更してください
-CONFIG_PATH="${PROJECT_ROOT}/training_config/xdmf_transformer.json" # 推論パラメータは訓練と同じものを使用
+# プロジェクトの場所、推論設定、保存先。
+PROJECT_ROOT="/workspace"
+CONFIG_PATH="${PROJECT_ROOT}/training_config/xdmf_gnn.json"  # モデルと入力列がチェックポイントに合う設定を選ぶ。
 LOG_DIR="${PROJECT_ROOT}/logs"
-PREDICT_BASE_DIR="${PROJECT_ROOT}/predictions/N=5000/re_80-400/re_100-300_transformer_s3" # 推論結果の保存先ディレクトリ
+PREDICT_BASE_DIR="${PROJECT_ROOT}/predictions/mesh_re100/n=2000/gt_noaug_mp10"
 
 mkdir -p "${LOG_DIR}"
 
-# --- 2. ハードウェア設定 ---
-export CUDA_VISIBLE_DEVICES="0" # 推論に使用するGPU IDを指定
-export OMP_NUM_THREADS=1        # 推論時はバッチサイズ1の逐次I/Oになるため、スレッド数は1で最適化
+# 使用する GPU を選び、CPU の並列スレッド数を制限する。
+export CUDA_VISIBLE_DEVICES="0"
+export OMP_NUM_THREADS=1
 
-# --- 3. ハイパーパラメータとチェックポイントの定義 ---
-PROJECT_NAME="prediction_project"
-# ⚠️ 訓練によって生成された最新、または最良のチェックポイントファイルheckpoのパスを指定してください
-MODEL_CHECKPOINT="${PROJECT_ROOT}/checkpoints/n=5000/re_100-300_transformer_m1.ckpt"
+# W&B の記録先と、推論に使うチェックポイント。
+PROJECT_NAME="mesh_scaling_predict"
+MODEL_CHECKPOINT="${PROJECT_ROOT}/checkpoints/mesh_re100/n=2000/re_100_transformer_mp10_noaug_300e_20261110_084136.ckpt"
 
-# --- 4. 実行前チェック ---
+# チェックポイントが存在することを確認する。
 if [ ! -f "${MODEL_CHECKPOINT}" ]; then
     echo "❌ エラー: 指定されたモデルチェックポイントが見つかりません:"
     echo "   ${MODEL_CHECKPOINT}"
@@ -34,7 +30,7 @@ if [ ! -f "${MODEL_CHECKPOINT}" ]; then
     exit 1
 fi
 
-# --- 5. 実行ログのタイムスタンプ生成 ---
+# 実行ごとにログファイルと結果の保存先を分ける。
 TIMESTAMP=$(date +"%Y%m%d_%H%M%S")
 EXEC_LOG="${LOG_DIR}/predict_${TIMESTAMP}.log"
 PREDICT_OUT_DIR="${PREDICT_BASE_DIR}/${TIMESTAMP}"
@@ -48,8 +44,7 @@ echo "   - 出力先フォルダ: ${PREDICT_OUT_DIR}"
 echo "   - 出力ログ: ${EXEC_LOG}"
 echo "========================================================================"
 
-# --- 6. 推論コマンドの実行 ---
-# `inference_mode=True` で内部駆動するため、VRAMや計算グラフの無駄を排除して超高速に処理されます
+# 時系列予測を実行し、ログを画面とファイルの両方へ出す。
 python3 "${PROJECT_ROOT}/predict.py" \
     --project_name="${PROJECT_NAME}" \
     --predict_parameters_path="${CONFIG_PATH}" \

@@ -11,12 +11,7 @@ from graphphysics.utils.nodetype import NodeType
 
 
 class Simulator(nn.Module):
-    """
-    シミュレータ・ラッパークラス。
-    コアとなるAIモデル（MeshGraphNetやTransformer等）を包み込み、
-    入力物理量・エッジ・予測ターゲットの正規化（標準化）処理、特徴量整形、
-    および学習状態（チェックポイント）のライフサイクルを一括管理する。
-    """
+    """モデルへの入出力を標準化し、予測を元の物理単位に戻す。"""
 
     def __init__(
         self,
@@ -31,20 +26,11 @@ class Simulator(nn.Module):
         model: nn.Module,
         device: torch.device,
         model_dir: str = "checkpoint/simulator.pth",
+        direct_output_indices: tuple[int, ...] | list[int] = (),
     ):
-        """
-        パラメータ:
-            node_input_size (int): ネットワークに入力するノード特徴量の最終次元数。
-            edge_input_size (int): ネットワークに入力するエッジ特徴量の最終次元数。
-            output_size (int): モデルが予測するターゲット（変化量）の次元数。
-            feature_index_start (int): 生データ内における、入力特徴量（速度等）の開始インデックス。
-            feature_index_end (int): 生データ内における、入力特徴量の終了インデックス。
-            output_index_start (int): 生データ内における、ターゲットに対応する現時刻フィールドの開始インデックス。
-            output_index_end (int): 生データ内における、ターゲットに対応する現時刻フィールドの終了インデックス。
-            node_type_index (int): 生データ内における、ノード属性（壁や流体など）の格納インデックス。
-            model (nn.Module): 演算コアとなるAIモデル（Processorを内包する実体）。
-            device (torch.device): 演算を実行するデバイス（CUDA/CPU）。
-            model_dir (str): チェックポイントファイルの保存・読込先パス。
+        """特徴量の列範囲と標準化の次元を設定する。
+        feature_index_start/end はモデル入力、output_index_start/end は予測対象の現在値。終了位置は含まない。
+        node_type_index はノード種別の列。direct_output_indices は差分ではなく次時刻値を予測する出力列の番号。
         """
         super(Simulator, self).__init__()
 
@@ -58,20 +44,23 @@ class Simulator(nn.Module):
 
         self.output_index_start = output_index_start
         self.output_index_end = output_index_end
+        self.register_buffer(
+            "_direct_output_mask",
+            torch.zeros(output_size, dtype=torch.bool, device=device),
+            persistent=False,
+        )
+        self.set_direct_output_indices(direct_output_indices)
 
         self.model_dir = model_dir
         self.model = model.to(device)
         
-        # --- 各種オンラインノーマライザーの初期化 ---
-        # 予測出力（物理量の変化量Δx）のスケールを標準化するためのノーマライザー
+        # 出力列ごとに、時間差分または次のフレームの値を標準化する。
         self._output_normalizer = Normalizer(
             size=output_size, name="output_normalizer", device=device
         )
-        # ネットワークに入力するノード全体特徴量を標準化するためのノーマライザー
         self._node_normalizer = Normalizer(
             size=node_input_size, name="node_normalizer", device=device
         )
-        # ネットワークに入力するエッジ幾何特徴量を標準化するためのノーマライザー
         self._edge_normalizer = (
             Normalizer(size=edge_input_size, name="edge_normalizer", device=device)
             if self.edge_input_size is not None
@@ -80,46 +69,47 @@ class Simulator(nn.Module):
 
         self.device = device
 
-    def _get_pre_target(self, inputs: Data) -> torch.Tensor:
-        """
-        現時刻のグラフ（inputs）から、予測対象の基準となる現在の物理量（pre-target: 例、現時刻の速度）を抽出する。
-        """
-        return inputs.x[:, self.output_index_start : self.output_index_end]
+    def set_direct_output_indices(self, indices: tuple[int, ...] | list[int]) -> None:
+        if not isinstance(indices, (tuple, list)) or any(
+            type(index) is not int or not 0 <= index < self.output_size for index in indices
+        ):
+            raise ValueError("model.direct_output_indices には出力範囲内の整数を指定してください。")
+        self.direct_output_indices = tuple(sorted(set(indices)))
+        self._direct_output_mask.zero_()
+        self._direct_output_mask[list(self.direct_output_indices)] = True
+
+    def check_checkpoint_output_indices(self, saved_indices: tuple[int, ...]) -> None:
+        if saved_indices != self.direct_output_indices:
+            raise ValueError(
+                "チェックポイントと model.direct_output_indices が一致しません。"
+                f" チェックポイント: {list(saved_indices)}, 設定: {list(self.direct_output_indices)}。"
+                " 学習を再開するには同じ設定を使用し、予測方式を変更するときは新規に学習してください。"
+            )
+
+    def _get_output_offset(self, inputs: Data) -> torch.Tensor:
+        current = inputs.x[:, self.output_index_start : self.output_index_end]
+        if self.direct_output_indices:
+            return current.masked_fill(self._direct_output_mask, 0)
+        return current
 
     def _get_target_normalized(
         self, inputs: Data, is_training: bool = True
     ) -> torch.Tensor:
-        """
-        正解の物理変化量（残差: Δx = y - x_t）を計算し、さらに出力を標準化（正規化）して教師ラベルを構築する。
-        """
-        target = inputs.y           # 次の時刻 t+dt の正解物理量
-        pre_target = self._get_pre_target(inputs) # 現在の時刻 t の物理量
-        
-        # 物理量の時間変化量（差分）を計算（残差学習のコア）
-        target_delta = target - pre_target
-        
-        # 変化量をノーマライザーに通してスケーリング（訓練時は統計情報も更新する）
-        target_delta_normalized = self._output_normalizer(target_delta, is_training)
-
-        return target_delta_normalized
+        """差分予測の列は現在値を引いてから標準化する。直接予測の列には次時刻値を使う。"""
+        target = inputs.y - self._get_output_offset(inputs)
+        return self._output_normalizer(target, is_training)
 
     def _get_one_hot_type(self, inputs: Data) -> torch.Tensor:
-        """
-        ノードの属性フィールド（インデックス番号）を、NodeType.SIZEの長さのワンホットベクトルに変換する。
-        例: 壁(1) ➔ [0, 1, 0, 0]
-        """
+        """ノード種別を NodeType.SIZE 次元のワンホット表現に変換する。"""
         node_type = inputs.x[:, self.node_type_index]
         return torch.nn.functional.one_hot(
-            torch.squeeze(node_type.long()), NodeType.SIZE
+            node_type.long(), NodeType.SIZE
         )
 
     def _build_node_features(
         self, inputs: Data, one_hot_type: torch.Tensor
     ) -> torch.Tensor:
-        """
-        抽出した純粋な物理特徴量（速度等）の後ろに、ノード属性のワンホットベクトルを結合して
-        モデルに入力する一連の複合ノード特徴量マトリクスを形成する。
-        """
+        """指定範囲の入力列に、ノード種別のワンホット表現を連結する。"""
         features = inputs.x[:, self.feature_index_start : self.feature_index_end]
         node_features = torch.cat([features, one_hot_type], dim=1)
 
@@ -128,26 +118,19 @@ class Simulator(nn.Module):
     def _build_input_graph(
         self, inputs: Data, is_training: bool
     ) -> Tuple[Data, torch.Tensor]:
-        """
-        生データをモデルがそのまま安全に食べられる「正規化済みのバッチグラフ」へと変換加工する。
-        """
-        # 1. 教師ラベルとなる、正規化された物理変化量（Δx）を取得
-        target_delta_normalized = self._get_target_normalized(inputs, is_training)
+        """入力と教師値を標準化し、モデルに渡すグラフを作る。"""
+        target_normalized = self._get_target_normalized(inputs, is_training)
         
-        # 2. ノードのワンホット属性を構築し、特徴量を結合
         one_hot_type = self._get_one_hot_type(inputs)
         node_features = self._build_node_features(inputs, one_hot_type)
 
-        # 3. 結合した複合ノード特徴量を標準化
         node_features_normalized = self._node_normalizer(node_features, is_training)
 
-        # 4. エッジ属性（距離ベクトル等）が存在する場合はエッジも標準化
         if self._edge_normalizer is not None:
             edge_attr = self._edge_normalizer(inputs.edge_attr, is_training)
         else:
             edge_attr = inputs.edge_attr
 
-        # 5. モデルに入力するための綺麗な正規化済みPyG Dataオブジェクトを新しくパッキング
         graph = Data(
             x=node_features_normalized,
             pos=inputs.pos,
@@ -155,71 +138,52 @@ class Simulator(nn.Module):
             edge_index=inputs.edge_index,
             node_type=inputs.x[:, self.node_type_index].long(),
         )
-        # 動的な隣接行列拡張が異なるサンプル間を接続しないよう、PyG Batch情報を保持する。
+        # バッチ境界を保持し、異なるグラフ間にエッジを追加しないようにする。
         input_batch = getattr(inputs, "batch", None)
         if input_batch is not None:
             graph.batch = input_batch
 
-        return graph, target_delta_normalized
+        return graph, target_normalized
 
     def build_outputs(self, inputs: Data, network_output: torch.Tensor) -> torch.Tensor:
-        """
-        ネットワークの予測出力（標準化された変化量）から、
-        正規化の逆変換を行い、現時刻の値を加算して最終的な「次ステップの実物理量」を復元・再構築する。
-        """
-        pre_target = self._get_pre_target(inputs) # 現時刻の実物理量（x_t）
-        update = self._output_normalizer.inverse(network_output) # AIの出力を物理スケール（m/s等）に復元
-        
-        # 次の時刻の絶対物理量を確定（ x_t+1 = x_t + Δx ）
-        return pre_target + update
+        """予測を元の単位に戻し、差分予測の列に現在値を足す。"""
+        prediction = self._output_normalizer.inverse(network_output)
+        return self._get_output_offset(inputs) + prediction
 
     def forward(
         self, inputs: Data
     ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+        """正規化済みの予測値と教師値を返す。
+        評価時は第 3 要素に元の単位での予測も返す。学習時は None。
         """
-        シミュレータの順伝播エントリポイント。
-        
-        戻り値（タプル）:
-            - network_output: モデルが直接予測した標準化デルタ値（Lossの計算用）
-            - target_delta_normalized: 正規化された正解デルタ値（Lossの計算用）
-            - outputs: 実スケールに復元された次ステップの予測物理場（検証・推論時のみ出力）
-        """
-        # 1. 入力データの正規化と整形を実行
-        graph, target_delta_normalized = self._build_input_graph(
+        graph, target_normalized = self._build_input_graph(
             inputs=inputs, is_training=self.training
         )
         
-        # 2. 演算コアモデル（Processorスタック）にグラフを投入して順伝播計算
         network_output = self.model(graph)
 
-        # 3. 訓練モードか評価・推論モードかで出力を出し分ける
         if self.training:
-            # 訓練時は逆伝播用の標準化出力テンソルのみを返し、計算コストとメモリをカット
-            return network_output, target_delta_normalized, None
+            return network_output, target_normalized, None
         else:
-            # 検証・推論時は、自律回帰ループ(Rollout)を回すために、実物理スケールに復元した値も計算して返す
             outputs = self.build_outputs(inputs=inputs, network_output=network_output)
-            return network_output, target_delta_normalized, outputs
+            return network_output, target_normalized, outputs
 
     def freeze_all(self) -> None:
-        """モデル内の全パラメータの勾配計算をストップ（フリーズ）させる。再学習の固定用。"""
+        """内部モデルの全パラメータを固定する。"""
         for param in self.model.parameters():
             param.requires_grad = False
 
     def load_checkpoint(self, ckpdir: Optional[str] = None) -> None:
-        """
-        チェックポイントバイナリ（.pth）から、モデルの重みだけでなく、
-        各ノーマライザーが記憶していた走行統計情報（平均・標準偏差バッファ）も完全にロードして復元する。
-        """
+        """チェックポイントを読み、予測方式を照合してからモデルと正規化の状態を復元する。"""
         if ckpdir is None:
             ckpdir = self.model_dir
             
         checkpoint = torch.load(ckpdir, map_location=self.device)
+        self.check_checkpoint_output_indices(tuple(checkpoint.get("direct_output_indices", ())))
         
-        # コアモデルの重みのロード
         self.load_state_dict(checkpoint["model"])
 
-        # 各ノーマライザーの内部バッファ値（平均、平方和、蓄積ステップ等）を復旧
+        # 状態辞書とは別に保存した正規化の設定と統計量も復元する。
         normalizer_keys = ["_output_normalizer", "_node_normalizer", "_edge_normalizer"]
         for key in normalizer_keys:
             normalizer_state = checkpoint.get(key, {})
@@ -231,17 +195,12 @@ class Simulator(nn.Module):
         logger.success(f"Simulatorモデルがチェックポイントのロードに成功しました: {ckpdir}")
 
     def save_checkpoint(self, savedir: Optional[str] = None) -> None:
-        """
-        現在のモデルの重みマトリクス、および各ノーマライザーの走行統計情報を
-        1つのチェックポイント辞書ファイルとしてまとめて安全に保存する。
-        """
+        """モデル、予測方式、標準化の統計量をチェックポイントに保存する。"""
         if savedir is None:
             savedir = self.model_dir
 
-        # 保存先の親ディレクトリが存在しない場合は自動作成
         os.makedirs(os.path.dirname(savedir), exist_ok=True)
 
-        # 保存するステートディクショナリのパッキング
         model_state = self.state_dict()
         output_normalizer_state = self._output_normalizer.get_variable()
         node_normalizer_state = self._node_normalizer.get_variable()
@@ -251,6 +210,7 @@ class Simulator(nn.Module):
 
         to_save = {
             "model": model_state,
+            "direct_output_indices": self.direct_output_indices,
             "_output_normalizer": output_normalizer_state,
             "_node_normalizer": node_normalizer_state,
             "_edge_normalizer": edge_normalizer_state,

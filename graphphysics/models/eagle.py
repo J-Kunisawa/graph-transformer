@@ -1,15 +1,7 @@
-"""EAGLE-style mesh transformer for the GraphPhysics PyG pipeline.
-
-This module adapts the model introduced in:
-
-    EAGLE: Large-scale Learning of Turbulent Fluid Dynamics with Mesh
-    Transformers (Janny et al., ICLR 2023)
-
-The upstream implementation assumes a dense ``[batch, time, node, feature]``
-layout and precomputed constrained k-means clusters.  This adaptation keeps the
-same encode -> cluster pooling -> global attention -> graph retrieval design,
-while exposing a one-step interface suitable for ``Simulator`` and variable
-size PyG graphs.
+"""PyTorch Geometric 用に適応した EAGLE メッシュ Transformer。
+元論文: EAGLE: Large-scale Learning of Turbulent Fluid Dynamics with Mesh
+Transformers (Janny et al., ICLR 2023)。
+ノードをクラスタに集約して全体の情報を交換し、各ノードに戻して 1 ステップ先を予測する。
 """
 
 from __future__ import annotations
@@ -49,12 +41,7 @@ def _make_mlp(
 
 
 def _morton_order(pos: torch.Tensor, bits: int = 10) -> torch.Tensor:
-    """Return a deterministic spatially local node ordering.
-
-    EAGLE normally consumes offline constrained-k-means clusters.  When those
-    labels are unavailable, Morton ordering provides a cheap, deterministic
-    fallback whose consecutive chunks remain spatially local.
-    """
+    """クラスタラベルがない場合に使う、座標の Morton 順序を求める。"""
 
     if pos.ndim != 2 or pos.shape[0] == 0:
         raise ValueError("pos は [num_nodes, space_dim] の非空テンソルである必要があります。")
@@ -76,12 +63,8 @@ def _morton_order(pos: torch.Tensor, bits: int = 10) -> torch.Tensor:
 def build_spatial_clusters(
     pos: torch.Tensor, cluster_size: int
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Build padded, balanced node clusters from coordinates.
-
-    Returns:
-        clusters: ``[num_clusters, cluster_size]`` local node indices. Padding
-            entries are ``-1``.
-        mask: Boolean tensor with the same shape; ``True`` marks real nodes.
+    """ノードを Morton 順に並べ、固定幅のクラスタに分ける。
+    clusters は [クラスタ数, cluster_size] のノード番号で、空きは -1。mask の True は有効なノードを示す。
     """
 
     if cluster_size <= 0:
@@ -104,7 +87,7 @@ def build_spatial_clusters(
 def clusters_from_labels(
     labels: torch.Tensor,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Convert one cluster label per node into padded EAGLE memberships."""
+    """ノードごとのラベルから、パディング付きのクラスタとマスクを作る。"""
 
     if labels.ndim != 1 or labels.numel() == 0:
         raise ValueError("cluster labels は [num_nodes] の非空テンソルである必要があります。")
@@ -156,7 +139,7 @@ def _node_to_cluster(
 
 
 class GraphNetworkBlock(nn.Module):
-    """Residual graph-network building block used by EAGLE."""
+    """EAGLE で使うノード・エッジ更新ブロック。"""
 
     def __init__(
         self,
@@ -202,7 +185,7 @@ class GraphNetworkBlock(nn.Module):
 
 
 class FourierPositionEncoder(nn.Module):
-    """Absolute and cluster-relative Fourier coordinate encoding."""
+    """絶対座標とクラスタ中心からの相対座標を Fourier 特徴量に変換する。"""
 
     def __init__(
         self, space_dim: int, num_frequencies: int = 8, frequency_start: int = -3
@@ -250,7 +233,7 @@ class FourierPositionEncoder(nn.Module):
 
 
 class GraphEncoder(nn.Module):
-    """Encode node state and local mesh geometry with residual GNN layers."""
+    """残差付き GNN で各ノードの状態と周辺の形状を符号化する。"""
 
     def __init__(
         self,
@@ -303,7 +286,7 @@ class GraphEncoder(nn.Module):
 
 
 class GraphPooling(nn.Module):
-    """Pool variable-size node groups into one token per cluster."""
+    """各クラスタのノードを GRU で集約して、1 つのトークンに変換する。"""
 
     def __init__(
         self, latent_size: int, position_size: int, token_size: int
@@ -340,7 +323,7 @@ class GraphPooling(nn.Module):
 
 
 class ClusterAttentionBlock(nn.Module):
-    """Pre-LN global self-attention over the pooled mesh tokens."""
+    """前置正規化を使い、クラスタのトークン間で自己アテンションを計算する。"""
 
     def __init__(
         self,
@@ -388,7 +371,7 @@ class ClusterAttentionBlock(nn.Module):
 
 
 class GraphRetriever(nn.Module):
-    """Broadcast cluster tokens back to nodes and refine them on mesh edges."""
+    """クラスタのトークンを各ノードに配り、メッシュのエッジを使って出力を更新する。"""
 
     def __init__(
         self,
@@ -432,11 +415,7 @@ class GraphRetriever(nn.Module):
 
 
 class EagleMeshTransformer(nn.Module):
-    """One-step EAGLE mesh transformer.
-
-    ``forward`` predicts the normalized state increment expected by
-    :class:`graphphysics.models.simulator.Simulator`.
-    """
+    """Simulator が受け取る、正規化済みの 1 ステップ予測を返す。"""
 
     def __init__(
         self,
@@ -562,5 +541,5 @@ class EagleMeshTransformer(nn.Module):
         )
 
 
-# Keep a familiar entry point for users of the upstream EAGLE implementation.
+# 元実装と同じ名前でもモデルを参照できるようにする。
 Model = EagleMeshTransformer
